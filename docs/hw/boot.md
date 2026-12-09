@@ -18,7 +18,7 @@ specifications (`ws.nesdev.org`).
 |---|---|
 | CPU registers | `CS = 0xFFFF`, `IP = 0x0000`, `DS = ES = SS = 0x0000`, `SP = 0x2000`, `FLAGS = 0xF002` (`IF = 0`) |
 | Internal RAM | Cleared to `0x00` |
-| `0xA0` (`SYS_CTRL1`) | Bit 0 = `1` (boot ROM locked out), bit 1 = hardware model (`0` WS / `1` WSC), bits 2..=3 copied from cartridge footer byte `0x0C` (bus width and ROM waitstates) |
+| `0xA0` (`SYS_CTRL1`) | Bit 0 = `1` (boot ROM locked out), bit 1 = hardware model (`0` WS / `1` WSC; `Model::Auto` defaults to WSC so dual-flagged colour cartridges do not trap in their monochrome warning screen), bit 2 = ROM bus width (`1` = 16-bit, `0` = 8-bit, inverted from footer byte `0x0C` bit 1), bit 3 = ROM waitstates (footer byte `0x0C` bit 2), bit 7 = `1` (cartridge bus test OK) |
 | `0x14` (`LCD_CTRL`) | `0x01` (LCD enabled) |
 | `0x1C..=0x1F` (`MONO_SHADES`) | `[0x20, 0x64, 0xA8, 0xEC]` (8 even grey shades) |
 | `0xB0` (`INT_BASE`) | `0x08` |

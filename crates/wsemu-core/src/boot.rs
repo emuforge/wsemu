@@ -89,16 +89,17 @@ pub fn apply_handoff(
     ieep.write_enabled = false;
     ieep.reg_ctrl = 0x03;
 
-    // Build `SYS_CTRL1` (`0xA0`):
+    // Build `SYS_CTRL1` (`0xA0`, per WSdev Wiki):
     // - bit 0 = 1: boot ROM locked out (cartridge visible at 0xF0000..0xFFFFF)
     // - bit 1 = hardware model (0 = WonderSwan mono, 1 = WonderSwan Color)
-    // - bit 2 = ROM bus width from cartridge footer byte 12 bit 1
+    // - bit 2 = ROM bus width (0 = 8-bit, 1 = 16-bit; footer byte 12 bit 1 is 1 for 8-bit)
     // - bit 3 = ROM waitstates from cartridge footer byte 12 bit 2
-    let mut sys_ctrl1 = 0x01u8;
+    // - bit 7 = 1: cartridge bus authentication test OK
+    let mut sys_ctrl1 = 0x81u8;
     if is_color_hw {
         sys_ctrl1 |= 0x02;
     }
-    if header.rom_bus_8bit {
+    if !header.rom_bus_8bit {
         sys_ctrl1 |= 0x04;
     }
     if header.rom_fast_wait {

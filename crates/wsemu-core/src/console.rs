@@ -18,8 +18,10 @@ use crate::input::Input;
 /// Console hardware model selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Model {
-    /// Choose WonderSwan Color when the cartridge header declares colour support,
-    /// otherwise original monochrome WonderSwan.
+    /// Default to WonderSwan Color hardware, which runs both WonderSwan Color
+    /// cartridges (including colour titles whose footer byte `0x07` is `0` so
+    /// they can display a mono-console warning screen on original WonderSwan)
+    /// and backwards-compatible monochrome WonderSwan cartridges.
     #[default]
     Auto,
     /// Original monochrome Bandai WonderSwan (ASWAN, 16 KiB RAM, 1 Kbit internal EEPROM).
@@ -361,8 +363,8 @@ impl Bus for Hardware {
             }
             0x62 if self.is_color_hw => self.sys_ctrl3 = val,
             0xA0 => {
-                // Bit 0 (boot ROM lockout) latches to 1; bit 1 (model) is read-only.
-                let fixed = (self.sys_ctrl1 & 0x03) | (val & 0x01);
+                // Bit 0 (boot ROM lockout) latches to 1; bits 1 and 7 are read-only hardware flags.
+                let fixed = (self.sys_ctrl1 & 0x83) | (val & 0x01);
                 self.sys_ctrl1 = fixed | (val & 0x0C);
             }
             0xA2 => self.tmr_ctrl = val & 0x0F,
@@ -440,9 +442,8 @@ impl WonderSwan {
     pub fn load_with_model(rom: &[u8], model: Model) -> Result<Self, &'static str> {
         let cart = Cartridge::load(rom)?;
         let is_color_hw = match model {
-            Model::Auto => cart.header.is_color,
+            Model::Auto | Model::WonderSwanColor => true,
             Model::WonderSwan => false,
-            Model::WonderSwanColor => true,
         };
         let ieep_kind = if is_color_hw { EepromKind::Kbit16 } else { EepromKind::Kbit1 };
         let mut ieep = Eeprom::new(ieep_kind, true);
@@ -769,5 +770,19 @@ mod tests {
     #[test]
     fn sha1_matches_known_fips_test_vector() {
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn auto_model_reports_wsc_hardware_and_bus_flags_in_sys_ctrl1() {
+        let mut rom = demo_rom();
+        // Set footer color byte to 0 (like WSC games that embed a mono-console warning screen).
+        rom[0xFFF7] = 0x00;
+        let auto = WonderSwan::load(&rom).unwrap();
+        assert!(auto.is_color_hardware());
+        assert_eq!(auto.hw.sys_ctrl1 & 0x87, 0x87); // bus OK (0x80) | 16-bit (0x04) | WSC (0x02) | lockout (0x01)
+
+        let mono = WonderSwan::load_with_model(&rom, Model::WonderSwan).unwrap();
+        assert!(!mono.is_color_hardware());
+        assert_eq!(mono.hw.sys_ctrl1 & 0x87, 0x85); // WSC bit 1 cleared
     }
 }
