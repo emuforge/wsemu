@@ -1,0 +1,3 @@
+# The releases that the lab runs (forge-sweep games.rs has the format). What identifies a
+# game is the lowercase SHA-1 of its raw .ws / .wsc ROM image.
+# Populated from retail Bandai WonderSwan and WonderSwan Color releases.

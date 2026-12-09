@@ -1,15 +1,15 @@
 # Development
 
-You need the Rust toolchain that `rust-toolchain.toml` names.
+You need the Rust toolchain named in `rust-toolchain.toml`.
 
 ```
 cargo build --release
 cargo test --workspace
-tools/check.sh          # everything CI runs; before every push
-tools/check.sh clippy   # only one of its parts: format, clippy, tests, licenses or markdown
+tools/check.sh          # everything CI runs; run before every push
+tools/check.sh clippy   # one part only: format, clippy, tests, licenses, or markdown
 ```
 
-`tools/check.sh` also needs two tools:
+`tools/check.sh` also requires `cargo-deny` and `forge-docs`:
 
 ```
 cargo install --locked cargo-deny
@@ -18,24 +18,54 @@ cargo install --locked --git https://github.com/emuforge/forge forge-docs
 
 ## Playing
 
-Document how to run `target/release/wsemu` with a game file, its default controls, any console
-settings in the menu, and how to build `wsemu-libretro` and `wsemu-wasm` once those crates exist.
+Run the standalone app with a `.ws`, `.wsc`, or `.zip` cartridge:
+
+```
+cargo run --release -p wsemu -- /path/to/game.wsc
+```
+
+Default controls map `X1–X4` to the D-pad (`up/right/down/left`), `A`/`B`/`Start`
+to `east`/`south`/`start`, and `Y1–Y4` to `north`/`r1`/`west`/`l1` (in vertical
+mode, the D-pad rotates onto `Y4/Y1/Y2/Y3`). All controls can be remapped in the
+overlay menu (`F1` / `Escape` / `guide`). Settings in the menu select
+**Orientation** (`Auto`, `Horizontal`, `Vertical (90° CCW)`) and **Console Model**
+(`Auto`, `WonderSwan (Mono)`, `WonderSwan Color`, applied at reset).
+
+Build the libretro and WebAssembly cores:
+
+```
+cargo build --release -p wsemu-libretro
+cargo build --release -p wsemu-wasm --target wasm32-unknown-unknown
+```
 
 ## Without a window (`wsemu-dev`)
 
-Document only the subcommands, flags, and Cargo features that `wsemu-dev` actually implements
-(`run`, `core`, `verify`, `reload`, `shot`, and comparing two builds with `forge`'s
-`tools/builds.py`). If this console has a BIOS, boot ROM, or firmware replacement and `wsemu-dev`
-implements the opt-in `firmware` Cargo feature (`--features firmware` with `compare`), document
-that here per [the harness's firmware rules](https://github.com/emuforge/harness/blob/main/guides/firmware.md).
+`wsemu-dev` runs cartridges headlessly for testing, timing, and debugging:
+
+```
+cargo run --release -p wsemu-dev -- run    /path/to/game.wsc 180
+cargo run --release -p wsemu-dev -- core   /path/to/game.wsc 180
+cargo run --release -p wsemu-dev -- verify /path/to/game.wsc 180
+cargo run --release -p wsemu-dev -- reload /path/to/game.wsc 180
+cargo run --release -p wsemu-dev -- shot   /path/to/game.wsc 180 shot.ppm
+cargo run --release -p wsemu-dev -- diag   /path/to/game.wsc 180
+cargo run --release -p wsemu-dev -- wav    /path/to/game.wsc 180 out.wav
+```
 
 ## The lab (`wsemu-lab`)
 
-Document how to run `wsemu-lab` (`sweep`, `summary`, `steady`, `identify`) and what identifies a
-title in `apps/wsemu-lab/games.tsv` once the lab exists.
+`wsemu-lab` wraps `forge-sweep` for unattended library runs. Each title is
+identified by the lowercase SHA-1 digest of its raw `.ws` / `.wsc` ROM image:
+
+```
+cargo run --release -p wsemu-lab -- identify /path/to/game.wsc
+cargo run --release -p wsemu-lab -- steady   /path/to/game.wsc
+cargo run --release -p wsemu-lab -- sweep    /path/to/roms
+cargo run --release -p wsemu-lab -- summary
+```
 
 ## This documentation
 
-It is the Markdown in `docs/`, and emuforge.org makes the pages. The harness says
-[how it is written](https://github.com/emuforge/harness/blob/main/guides/documentation.md), and
-`forge-docs check .` (part of `tools/check.sh`) validates every page and link.
+The site at `emuforge.org/emulators/wsemu/docs/` builds directly from `docs/`.
+`forge-docs check .` (run by `tools/check.sh markdown`) validates every page,
+heading, and link.

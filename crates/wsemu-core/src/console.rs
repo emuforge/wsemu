@@ -598,6 +598,18 @@ impl WonderSwan {
         self.hw.display.write_picture_rgba(orientation, dst);
     }
 
+    /// Return the current picture as `(width, height, rgb24)` in the given orientation.
+    pub fn picture_rgb(&self, orientation: Orientation) -> (u32, u32, Vec<u8>) {
+        let (w, h) = Self::dimensions(orientation);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        self.write_picture_rgba(orientation, &mut rgba);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in rgba.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        (w, h, rgb)
+    }
+
     /// Dimensions `(width, height)` for the given [`Orientation`].
     pub const fn dimensions(orientation: Orientation) -> (u32, u32) {
         match orientation {

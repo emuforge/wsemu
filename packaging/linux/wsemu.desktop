@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=wsemu
+Comment=Bandai WonderSwan and WonderSwan Color emulator
+Exec=wsemu %f
+Icon=wsemu
+Terminal=false
+Categories=Game;Emulator;
