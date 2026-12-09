@@ -397,7 +397,7 @@ impl Display {
             let tile_idx = usize::from(attr & 0x01FF);
             // Sprites always use palettes 8..=15 and tile bank 0.
             let palette = 8 + usize::from((attr >> 9) & 0x07);
-            let clip_inside = attr & 0x1000 != 0;
+            let clip_outside = attr & 0x1000 != 0;
             let front_of_scr2 = attr & 0x2000 != 0;
             let hflip = attr & 0x4000 != 0;
             let vflip = attr & 0x8000 != 0;
@@ -416,8 +416,9 @@ impl Display {
                 if spr_win_en {
                     let wx = screen_x as u8;
                     let inside = in_win_y && wx >= self.spr_win[0] && wx <= self.spr_win[2];
-                    // Bit 12: 1 = draw only inside window, 0 = draw only outside window.
-                    if (clip_inside && !inside) || (!clip_inside && inside) {
+                    // Bit 12 matches Screen 2 window bit 4:
+                    // 0 = draw only inside window, 1 = draw only outside window.
+                    if (clip_outside && inside) || (!clip_outside && !inside) {
                         continue;
                     }
                 }
@@ -632,5 +633,51 @@ mod tests {
         disp.render_scanline(0, &ram);
         assert_eq!(&disp.framebuffer[4..8], &[0x00, 0xFF, 0x00, 0xFF]); // x=1 outside
         assert_eq!(&disp.framebuffer[8..12], &[0x00, 0x00, 0x00, 0xFF]); // x=2 inside
+    }
+
+    #[test]
+    fn sprite_window_bit12_clips_inside_when_0_and_outside_when_1() {
+        let mut ram = vec![0u8; 65_536];
+        let mut disp = Display::new();
+        disp.write_port(0x60, 0xE0, true); // 4bpp packed
+        disp.write_port(0x00, 0x0C, true); // Sprites + Sprite window enabled
+        disp.write_port(0x04, 0x06, true); // OAM at 0x0C00
+        disp.write_port(0x05, 0, true);
+        disp.write_port(0x06, 2, true);
+        // Sprite window covers x = 0..=7, y = 0..=7
+        disp.write_port(0x0C, 0, true);
+        disp.write_port(0x0D, 0, true);
+        disp.write_port(0x0E, 7, true);
+        disp.write_port(0x0F, 7, true);
+
+        // Palette 8 colour 1 = red, colour 2 = green
+        ram[0xFE00 + 8 * 32 + 2] = 0x00;
+        ram[0xFE00 + 8 * 32 + 3] = 0x0F;
+        ram[0xFE00 + 8 * 32 + 4] = 0xF0;
+        ram[0xFE00 + 8 * 32 + 5] = 0x00;
+
+        // Tile 1 = all colour 1, Tile 2 = all colour 2
+        ram[0x4000 + 32..0x4000 + 36].fill(0x11);
+        ram[0x4000 + 64..0x4000 + 68].fill(0x22);
+
+        // Sprite 0 at x=4..11: tile 1, bit 12 = 0 (draw INSIDE window x=4..7 only)
+        ram[0x0C00] = 1;
+        ram[0x0C01] = 0x20;
+        ram[0x0C02] = 0;
+        ram[0x0C03] = 4;
+
+        // Sprite 1 at x=4..11: tile 2, bit 12 = 1 (draw OUTSIDE window x=8..11 only)
+        ram[0x0C04] = 2;
+        ram[0x0C05] = 0x30;
+        ram[0x0C06] = 0;
+        ram[0x0C07] = 4;
+
+        disp.latch_oam(&ram);
+        disp.render_scanline(0, &ram);
+
+        // x=4 (inside window): sprite 0 (red) visible, sprite 1 (green) clipped
+        assert_eq!(&disp.framebuffer[4 * 4..4 * 4 + 4], &[0xFF, 0x00, 0x00, 0xFF]);
+        // x=8 (outside window): sprite 0 (red) clipped, sprite 1 (green) visible
+        assert_eq!(&disp.framebuffer[8 * 4..8 * 4 + 4], &[0x00, 0xFF, 0x00, 0xFF]);
     }
 }

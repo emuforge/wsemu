@@ -28,7 +28,9 @@ transparent.
 - **Sprites (`0x00` bit 2):** Up to 128 sprites (`0x04..=0x06`, latched into
   internal OAM at VBlank), 32 evaluated per scanline. Sprites always use tile
   bank 0 and palettes `8..=15`, support per-sprite priority relative to Screen 2
-  (bit 13), and inside/outside sprite window clipping (`0x0C..=0x0F`, bit 12).
+  (bit 13: `1` in front of Screen 2, `0` behind Screen 2), and sprite window
+  clipping (`0x0C..=0x0F`, bit 12: `0` draw inside window, `1` draw outside
+  window — matching Screen 2 window bit 4).
 - **Orientation:** Cartridges with vertical orientation rotate the rendered
   `224×144` framebuffer 90° counter-clockwise to `144×224` at presentation time.
 

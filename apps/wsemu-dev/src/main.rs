@@ -232,7 +232,7 @@ fn main() -> ExitCode {
                 ws.hw.vblank_reload,
             );
             println!(
-                "DISP ctrl={:02X} lcd={:02X} mode={:02X} ({:?}) map={:02X} spr={:02X}/{}+{} colors={}",
+                "DISP ctrl={:02X} lcd={:02X} mode={:02X} ({:?}) map={:02X} spr={:02X}/{}+{} scr2_win={:?} spr_win={:?} colors={}",
                 ws.hw.display.disp_ctrl,
                 ws.hw.display.lcd_ctrl,
                 ws.hw.display.video_mode_reg,
@@ -241,8 +241,35 @@ fn main() -> ExitCode {
                 ws.hw.display.spr_base,
                 ws.hw.display.spr_first,
                 ws.hw.display.spr_count,
+                ws.hw.display.scr2_win,
+                ws.hw.display.spr_win,
                 unique_colors(ws.framebuffer()),
             );
+            let count = usize::from(ws.hw.display.spr_count).min(16);
+            for i in 0..count {
+                let idx = (usize::from(ws.hw.display.spr_first) + i) & 0x7F;
+                let b = idx * 4;
+                let attr = u16::from_le_bytes([
+                    ws.hw.display.oam_latch[b],
+                    ws.hw.display.oam_latch[b + 1],
+                ]);
+                let sy = ws.hw.display.oam_latch[b + 2];
+                let sx = ws.hw.display.oam_latch[b + 3];
+                println!(
+                    "  SPR[{idx:3}]: attr={attr:04X} (tile={:3} pal={} win={} pri={} hf={} vf={}) pos=({sx:3},{sy:3})",
+                    attr & 0x1FF,
+                    8 + ((attr >> 9) & 7),
+                    (attr >> 12) & 1,
+                    (attr >> 13) & 1,
+                    (attr >> 14) & 1,
+                    (attr >> 15) & 1,
+                );
+            }
+            if let Some(out_ppm) = args.get(4) {
+                let orient = ws.orientation();
+                let (w, h, rgb) = ws.picture_rgb(orient);
+                let _ = write_ppm(Path::new(out_ppm), w, h, &rgb);
+            }
             println!(
                 "CART lin={:04X} sram={:04X} rom0={:04X} rom1={:04X} save={:?} rtc={}",
                 ws.hw.cart.bank_linear,
@@ -252,6 +279,89 @@ fn main() -> ExitCode {
                 ws.hw.cart.header.save_kind,
                 ws.hw.cart.header.has_rtc,
             );
+            ExitCode::SUCCESS
+        }
+        "state-diag" => {
+            let state_path = Path::new(args.get(2).map_or("", String::as_str));
+            let state_bytes = match fs::read(state_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read state {}: {e}", state_path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut ws = WonderSwan::load(&data).expect("load");
+            let loaded = ws.load_state(&state_bytes).or_else(|_| {
+                // forge-app wraps standalone slot files with an outer EMUFORG header.
+                let inner = state_bytes
+                    .windows(8)
+                    .skip(1)
+                    .position(|w| w == b"EMUFORG\x01")
+                    .map(|p| &state_bytes[p + 1..])
+                    .ok_or_else(|| "cannot locate inner savestate".to_owned())?;
+                ws.load_state(inner)
+            });
+            if let Err(e) = loaded {
+                eprintln!("load_state failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            ws.run_frame(Input::NONE);
+            println!(
+                "DISP ctrl={:02X} lcd={:02X} mode={:02X} ({:?}) map={:02X} spr_base={:02X} spr_first={} spr_count={} scr1_scr={:?} scr2_scr={:?} scr2_win={:?} spr_win={:?}",
+                ws.hw.display.disp_ctrl,
+                ws.hw.display.lcd_ctrl,
+                ws.hw.display.video_mode_reg,
+                ws.hw.display.video_mode(),
+                ws.hw.display.map_base,
+                ws.hw.display.spr_base,
+                ws.hw.display.spr_first,
+                ws.hw.display.spr_count,
+                ws.hw.display.scr1_scroll,
+                ws.hw.display.scr2_scroll,
+                ws.hw.display.scr2_win,
+                ws.hw.display.spr_win,
+            );
+            let count = usize::from(ws.hw.display.spr_count).min(32);
+            println!("Active OAM (count={}):", ws.hw.display.spr_count);
+            for i in 0..count {
+                let idx = (usize::from(ws.hw.display.spr_first) + i) & 0x7F;
+                let b = idx * 4;
+                let attr = u16::from_le_bytes([
+                    ws.hw.display.oam_latch[b],
+                    ws.hw.display.oam_latch[b + 1],
+                ]);
+                let sy = ws.hw.display.oam_latch[b + 2];
+                let sx = ws.hw.display.oam_latch[b + 3];
+                let tile = usize::from(attr & 0x1FF);
+                // Check if tile bytes in bank 0 (0x4000) and bank 1 (0x8000) are non-zero!
+                let b0_nz = ws.hw.ram[0x4000 + tile * 32..0x4000 + tile * 32 + 32]
+                    .iter()
+                    .filter(|&&v| v != 0)
+                    .count();
+                let b1_nz = ws.hw.ram[0x8000 + tile * 32..0x8000 + tile * 32 + 32]
+                    .iter()
+                    .filter(|&&v| v != 0)
+                    .count();
+                let pal = 8 + usize::from((attr >> 9) & 7);
+                let pal_nz = (0..16)
+                    .filter(|&c| {
+                        let o = 0xFE00 + pal * 32 + c * 2;
+                        ws.hw.ram[o] != 0 || ws.hw.ram[o + 1] != 0
+                    })
+                    .count();
+                println!(
+                    "  SPR[{idx:3}]: attr={attr:04X} (tile={tile:3} pal={pal:2}[nz={pal_nz:2}] win={} pri={} hf={} vf={}) pos=({sx:3},{sy:3}) tile_nz=(b0:{b0_nz:2},b1:{b1_nz:2})",
+                    (attr >> 12) & 1,
+                    (attr >> 13) & 1,
+                    (attr >> 14) & 1,
+                    (attr >> 15) & 1,
+                );
+            }
+            if let Some(out_ppm) = args.get(3) {
+                let orient = ws.orientation();
+                let (w, h, rgb) = ws.picture_rgb(orient);
+                let _ = write_ppm(Path::new(out_ppm), w, h, &rgb);
+            }
             ExitCode::SUCCESS
         }
         "wav" => {
