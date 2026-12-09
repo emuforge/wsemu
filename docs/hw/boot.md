@@ -21,6 +21,7 @@ specifications (`ws.nesdev.org`).
 | `0xA0` (`SYS_CTRL1`) | Bit 0 = `1` (boot ROM locked out), bit 1 = hardware model (`0` WS / `1` WSC; `Model::Auto` defaults to WSC so dual-flagged colour cartridges do not trap in their monochrome warning screen), bit 2 = ROM bus width (`1` = 16-bit, `0` = 8-bit, inverted from footer byte `0x0C` bit 1), bit 3 = ROM waitstates (footer byte `0x0C` bit 2), bit 7 = `1` (cartridge bus test OK) |
 | `0x14` (`LCD_CTRL`) | `0x01` (LCD enabled) |
 | `0x1C..=0x1F` (`MONO_SHADES`) | `[0x20, 0x64, 0xA8, 0xEC]` (8 even grey shades) |
+| `0xA2` (`TMR_CTRL`) | `0x0C` (VBlank timer enabled + auto-reload; reload/counter left at `0` so no timer IRQ fires until a cartridge loads `0xA6..=0xA7`, matching cartridges such as *Taikyoku Igo* that rely on bits 2–3 already being set at hand-off and only mask bits 0–1) |
 | `0xB0` (`INT_BASE`) | `0x08` |
 | `0xC0..=0xC3` (mapper banks) | `0xFF` (`0xFFFF`), mapping the final ROM bank to `0xF0000..=0xFFFFF` |
 | Internal EEPROM (`0x60..=0x83`) | Owner name `"WSEMU"`, birth date `2000-01-01` (BCD), sex/blood type unset, WSC flag `0x03`, hardware protect bit `0xBE` bit 7 latched |

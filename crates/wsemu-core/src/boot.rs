@@ -17,6 +17,12 @@ use crate::cpu::{V30mz, flag, reg16, seg};
 use crate::display::Display;
 use crate::eeprom::Eeprom;
 
+/// Post-boot value of `TMR_CTRL` (`0xA2`): VBlank timer enabled + auto-reload (`0x0C`).
+/// The console's boot ROM uses the VBlank timer during its startup sequence and leaves
+/// bits 2–3 set at hand-off (games such as *Taikyoku Igo* load `0xA6..=0xA7` and only
+/// touch bits 0–1 of `0xA2` via read-modify-write).
+pub const POST_BOOT_TMR_CTRL: u8 = 0x0C;
+
 /// Initialize the internal Microwire EEPROM with clean, valid personal-profile
 /// defaults in the documented system region (`0x60..=0x83`).
 pub fn init_internal_eeprom(ee: &mut Eeprom, is_color: bool) {

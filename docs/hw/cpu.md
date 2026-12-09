@@ -31,6 +31,16 @@ omits the NEC V20/V30 extension opcodes:
 - **Interrupt shadow:** `STI`, `MOV SS`, and `POP SS` inhibit maskable hardware
   interrupts and single-step (`TF`) traps for the immediately following
   instruction.
+- **WonderSwan `HLT` wake-up:** On WonderSwan hardware, any enabled pending
+  interrupt (`0xB2 & 0xB4 != 0`) wakes the V30MZ out of `HLT` even when `IF == 0`,
+  resuming execution at the instruction after `HLT` without vectoring to an ISR
+  (used by titles that run `CLI; HLT; STI` to avoid VBlank race conditions).
+- **ROM bank-switch prefetch buffer:** The V30MZ includes an internal instruction
+  prefetch queue. When an `OUT` instruction modifies a cartridge ROM banking port
+  (`0xC0`, `0xC2`, `0xC3`, `0xD0..=0xD5`) covering the segment currently executing
+  at `CS:IP`, `wsemu` snapshots the next 8 bytes from the old bank so an
+  immediately following instruction (such as `JMP FAR`) completes before control
+  transfers to the new segment.
 - **Repeated string instructions (`REP`/`REPE`/`REPNE`):** execute one element
   per `step()` call and rewind `IP` to the prefix start while `CX != 0`, so
   hardware timers, DMA, and interrupts remain cycle-granular.

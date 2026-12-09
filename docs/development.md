@@ -49,6 +49,7 @@ cargo run --release -p wsemu-dev -- verify /path/to/game.wsc 180
 cargo run --release -p wsemu-dev -- reload /path/to/game.wsc 180
 cargo run --release -p wsemu-dev -- shot   /path/to/game.wsc 180 shot.ppm
 cargo run --release -p wsemu-dev -- diag   /path/to/game.wsc 180
+cargo run --release -p wsemu-dev -- trace  /path/to/game.wsc 80
 cargo run --release -p wsemu-dev -- state-diag /path/to/game.wsc /path/to/slot0.state [out.ppm]
 cargo run --release -p wsemu-dev -- wav    /path/to/game.wsc 180 out.wav
 ```

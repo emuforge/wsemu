@@ -200,6 +200,7 @@ impl WonderSwan {
         if candidate.hw.display.lcd_vtotal < 144 {
             candidate.hw.display.lcd_vtotal = 144;
         }
+        candidate.cpu.clear_prefetch();
         candidate.hw.cart.rebuild_seg_table();
         candidate.hw.display.invalidate_palettes();
         candidate.hw.audio.invalidate_cache();

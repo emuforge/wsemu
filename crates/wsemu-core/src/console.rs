@@ -133,6 +133,13 @@ impl Hardware {
         self.is_color_hw && self.display.is_color_mode()
     }
 
+    /// True if any enabled hardware interrupt is pending in `0xB2 & 0xB4`
+    /// (wakes WonderSwan V30MZ out of `HLT` even when `IF == 0`).
+    #[inline(always)]
+    pub const fn has_unmasked_irq(&self) -> bool {
+        (self.int_enable & self.int_status) != 0
+    }
+
     /// True if an unmasked hardware interrupt is pending and CPU `IF` is enabled.
     #[inline(always)]
     pub const fn has_pending_irq(&self, cpu_flags: u16) -> bool {
@@ -662,7 +669,7 @@ impl WonderSwan {
             gdma_len: 0,
             gdma_ctrl: 0,
             dma_stall_cycles: 0,
-            tmr_ctrl: 0,
+            tmr_ctrl: boot::POST_BOOT_TMR_CTRL,
             hblank_reload: 0,
             vblank_reload: 0,
             hblank_counter: 0,
@@ -703,7 +710,7 @@ impl WonderSwan {
         self.hw.gdma_len = 0;
         self.hw.gdma_ctrl = 0;
         self.hw.dma_stall_cycles = 0;
-        self.hw.tmr_ctrl = 0;
+        self.hw.tmr_ctrl = boot::POST_BOOT_TMR_CTRL;
         self.hw.hblank_reload = 0;
         self.hw.vblank_reload = 0;
         self.hw.hblank_counter = 0;
@@ -740,11 +747,9 @@ impl WonderSwan {
         let mut failed_back_target: (u16, u16) = (0xFFFF, 0xFFFF);
 
         'frame: while ran < max_cycles {
-            // Fast-skip HLT idle cycles while no interrupt can wake the CPU.
-            // Advances directly to the next scanline boundary or audio event while
-            // staying bit-identical to 1-cycle HLT stepping.
-            if self.cpu.halted && !self.cpu.irq_inhibit && !self.hw.has_pending_irq(self.cpu.flags)
-            {
+            // Fast-skip HLT idle cycles while no enabled interrupt can wake the CPU
+            // (on WonderSwan, any pending `int_enable & int_status` wakes HLT even if IF == 0).
+            if self.cpu.halted && !self.cpu.irq_inhibit && !self.hw.has_unmasked_irq() {
                 let to_line_end = CYCLES_PER_LINE - self.hw.line_cycles;
                 let max_rem = max_cycles - ran;
                 let skip = if self.hw.audio.is_completely_silent() {
@@ -1267,5 +1272,44 @@ mod tests {
             assert_eq!(fast2.audio(), eager2.audio());
         }
         assert_eq!(u16::from_le_bytes([fast2.hw.ram[0x0200], fast2.hw.ram[0x0201]]), 4);
+    }
+
+    #[test]
+    fn post_boot_vblank_timer_fires_without_writing_tmr_ctrl() {
+        // Mirrors cartridges (e.g. Taikyoku Igo) that rely on the boot ROM leaving
+        // TMR_CTRL (0xA2) = 0x0C (VBlank timer enable + auto-reload) and only load
+        // 0xA6..=0xA7 = 1 before enabling VBlank Timer IRQ (0x20).
+        let mut rom = vec![0x90; 65_536];
+        #[rustfmt::skip]
+        let code: &[u8] = &[
+            0x31, 0xC0,                         // XOR AX, AX
+            0x8E, 0xD8,                         // MOV DS, AX
+            0x8E, 0xD0,                         // MOV SS, AX
+            0xBC, 0x00, 0x20,                   // MOV SP, 0x2000
+            0xC7, 0x06, 0x94, 0x00, 0x00, 0x01, // IVT[0x25] (VBlank timer) -> F000:0100
+            0xC7, 0x06, 0x96, 0x00, 0x00, 0xF0,
+            0xB8, 0x01, 0x00,                   // MOV AX, 1
+            0xBA, 0xA6, 0x00,                   // MOV DX, 0x00A6
+            0xEF,                               // OUT DX, AX (without writing 0xA2)
+            0xB0, 0x20, 0xE6, 0xB0,             // INT_BASE = 0x20
+            0xB0, 0x20, 0xE6, 0xB2,             // INT_ENABLE = VBlank Timer (0x20)
+            0xFB,                               // STI
+            0xF4,                               // HLT
+            0xEB, 0xFD,                         // JMP -3
+        ];
+        rom[..code.len()].copy_from_slice(code);
+        rom[0x0100..0x0109].copy_from_slice(&[
+            0xFF, 0x06, 0x00, 0x02, // INC WORD [0x0200]
+            0xB0, 0x20, 0xE6, 0xB6, // ACK 0x20
+            0xCF, // IRET
+        ]);
+        rom[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0x00, 0x00, 0x00, 0xF0]);
+
+        let mut ws = WonderSwan::load(&rom).unwrap();
+        assert_eq!(ws.hw.tmr_ctrl, boot::POST_BOOT_TMR_CTRL);
+        for _ in 0..3 {
+            ws.run_frame(Input::NONE);
+        }
+        assert_eq!(u16::from_le_bytes([ws.hw.ram[0x0200], ws.hw.ram[0x0201]]), 3);
     }
 }

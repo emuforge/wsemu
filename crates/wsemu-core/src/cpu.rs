@@ -176,6 +176,13 @@ pub struct V30mz {
     pub halted: bool,
     /// Interrupt-inhibition shadow (set after `STI`, `MOV SS`, `POP SS`).
     pub irq_inhibit: bool,
+    /// Snapshot of up to 8 prefetched instruction bytes captured when an `OUT`
+    /// instruction switches the cartridge ROM bank currently being executed.
+    prefetch: [u8; 8],
+    prefetch_cs: u16,
+    prefetch_ip: u16,
+    prefetch_pos: u8,
+    prefetch_len: u8,
 }
 
 impl Default for V30mz {
@@ -194,6 +201,50 @@ impl V30mz {
             flags: flag::FIXED_ONE,
             halted: false,
             irq_inhibit: false,
+            prefetch: [0; 8],
+            prefetch_cs: 0,
+            prefetch_ip: 0,
+            prefetch_pos: 0,
+            prefetch_len: 0,
+        }
+    }
+
+    /// Clear any buffered instruction-prefetch snapshot (e.g. on savestate load).
+    #[inline]
+    pub fn clear_prefetch(&mut self) {
+        self.prefetch = [0; 8];
+        self.prefetch_cs = 0;
+        self.prefetch_ip = 0;
+        self.prefetch_pos = 0;
+        self.prefetch_len = 0;
+    }
+
+    /// Snapshot up to 8 bytes of the V30MZ instruction prefetch queue when an
+    /// `OUT` instruction switches the cartridge ROM bank currently executing at
+    /// `CS:IP` (e.g. `OUT 0xC0, AL` immediately followed by `JMP FAR`).
+    #[cold]
+    fn capture_rom_prefetch<B: Bus>(&mut self, bus: &mut B, port: u16, is_word: bool) {
+        let switches_seg = |p: u8, exec_seg: u32| -> bool {
+            match p {
+                0xC2 | 0xD2 | 0xD3 => exec_seg == 2,
+                0xC3 | 0xD4 | 0xD5 => exec_seg == 3,
+                0xC0 | 0xD0 | 0xD1 => exec_seg >= 4,
+                _ => false,
+            }
+        };
+        let exec_seg = Self::phys(self.sreg[seg::CS], self.ip) >> 16;
+        let p0 = (port & 0xFF) as u8;
+        let p1 = (port.wrapping_add(1) & 0xFF) as u8;
+        if switches_seg(p0, exec_seg) || (is_word && switches_seg(p1, exec_seg)) {
+            let cs = self.sreg[seg::CS];
+            let ip = self.ip;
+            for (i, slot) in self.prefetch.iter_mut().enumerate() {
+                *slot = bus.read_u8(Self::phys(cs, ip.wrapping_add(i as u16)));
+            }
+            self.prefetch_cs = cs;
+            self.prefetch_ip = ip;
+            self.prefetch_pos = 0;
+            self.prefetch_len = 8;
         }
     }
 
@@ -294,6 +345,19 @@ impl V30mz {
 
     #[inline(always)]
     fn fetch_u8<B: Bus>(&mut self, bus: &mut B) -> u8 {
+        if self.prefetch_len != 0 {
+            if self.sreg[seg::CS] == self.prefetch_cs && self.ip == self.prefetch_ip {
+                let v = self.prefetch[usize::from(self.prefetch_pos)];
+                self.prefetch_pos += 1;
+                self.prefetch_ip = self.prefetch_ip.wrapping_add(1);
+                self.ip = self.ip.wrapping_add(1);
+                if self.prefetch_pos >= self.prefetch_len {
+                    self.clear_prefetch();
+                }
+                return v;
+            }
+            self.clear_prefetch();
+        }
         let v = self.mem_read_u8(bus, seg::CS, self.ip);
         self.ip = self.ip.wrapping_add(1);
         v
@@ -301,6 +365,11 @@ impl V30mz {
 
     #[inline(always)]
     fn fetch_u16<B: Bus>(&mut self, bus: &mut B) -> u16 {
+        if self.prefetch_len != 0 {
+            let lo = self.fetch_u8(bus);
+            let hi = self.fetch_u8(bus);
+            return u16::from_le_bytes([lo, hi]);
+        }
         let v = self.mem_read_u16(bus, seg::CS, self.ip);
         self.ip = self.ip.wrapping_add(2);
         v
@@ -345,10 +414,13 @@ impl V30mz {
             if bus.poll_nmi() {
                 return self.interrupt(bus, 2);
             }
-            if self.has_flag(flag::IF)
-                && let Some(vec) = bus.poll_irq()
-            {
-                return self.interrupt(bus, vec);
+            if let Some(vec) = bus.poll_irq() {
+                if self.has_flag(flag::IF) {
+                    return self.interrupt(bus, vec);
+                }
+                // On WonderSwan V30MZ, any enabled pending interrupt wakes the CPU
+                // from HLT even when IF == 0 (resuming without entering the ISR).
+                self.halted = false;
             }
         }
 
@@ -1169,11 +1241,17 @@ impl V30mz {
             }
             0xE6 => {
                 let port = u16::from(self.fetch_u8(bus));
+                if port & 0xE0 == 0xC0 {
+                    self.capture_rom_prefetch(bus, port, false);
+                }
                 bus.out_u8(port, self.r8(0));
                 6
             }
             0xE7 => {
                 let port = u16::from(self.fetch_u8(bus));
+                if port & 0xE0 == 0xC0 {
+                    self.capture_rom_prefetch(bus, port, true);
+                }
                 bus.out_u16(port, self.r16(reg16::AX));
                 6
             }
@@ -1216,11 +1294,17 @@ impl V30mz {
             }
             0xEE => {
                 let port = self.r16(reg16::DX);
+                if port & 0xE0 == 0xC0 {
+                    self.capture_rom_prefetch(bus, port, false);
+                }
                 bus.out_u8(port, self.r8(0));
                 6
             }
             0xEF => {
                 let port = self.r16(reg16::DX);
+                if port & 0xE0 == 0xC0 {
+                    self.capture_rom_prefetch(bus, port, true);
+                }
                 bus.out_u16(port, self.r16(reg16::AX));
                 6
             }
@@ -2532,6 +2616,73 @@ mod tests {
         bus.write_u8(0x10000, 0x12);
         bus.load(0, &[0xA1, 0xFF, 0xFF]); // MOV AX, [0xFFFF]
         cpu.step(&mut bus);
+        assert_eq!(cpu.r16(reg16::AX), 0x1234);
+    }
+
+    #[test]
+    fn hlt_wakes_on_pending_irq_even_when_if_is_clear() {
+        let mut bus = FlatBus::new();
+        let mut cpu = V30mz::new();
+        cpu.sreg[seg::CS] = 0;
+        cpu.sreg[seg::SS] = 0;
+        cpu.gpr[reg16::SP] = 0x1000;
+        cpu.put_flag(flag::IF, false);
+        bus.write_u16(0x20 * 4, 0x0500);
+        bus.load(0, &[0xF4, 0x40]); // HLT ; INC AX
+        cpu.step(&mut bus);
+        assert!(cpu.halted);
+        assert_eq!(cpu.ip, 1);
+
+        // An enabled pending interrupt wakes the WonderSwan V30MZ out of HLT
+        // even with IF == 0, resuming at INC AX without entering the ISR.
+        bus.pending_irq = Some(0x20);
+        cpu.step(&mut bus);
+        assert!(!cpu.halted);
+        assert_eq!(cpu.ip, 2);
+        assert_eq!(cpu.r16(reg16::AX), 1);
+    }
+
+    #[test]
+    fn out_to_rom_bank_preserves_prefetched_following_jump() {
+        struct BankSwitchBus {
+            mem: Vec<u8>,
+            switched: bool,
+        }
+        impl Bus for BankSwitchBus {
+            fn read_u8(&mut self, addr: u32) -> u8 {
+                let a = (addr & 0xF_FFFF) as usize;
+                if self.switched && a >= 0xF_0000 { 0xFF } else { self.mem[a] }
+            }
+            fn write_u8(&mut self, addr: u32, val: u8) {
+                self.mem[(addr & 0xF_FFFF) as usize] = val;
+            }
+            fn in_u8(&mut self, _port: u16) -> u8 {
+                0
+            }
+            fn out_u8(&mut self, port: u16, _val: u8) {
+                if (port & 0xFF) == 0xC0 {
+                    self.switched = true;
+                }
+            }
+        }
+
+        let mut bus = BankSwitchBus { mem: vec![0; 0x10_0000], switched: false };
+        // At FFFE:0000 (phys FFFE0): MOV AL, 0x0E ; OUT 0xC0, AL ; JMP FAR 2000:0000
+        let stub: &[u8] = &[0xB0, 0x0E, 0xE6, 0xC0, 0xEA, 0x00, 0x00, 0x00, 0x20];
+        bus.mem[0xF_FFE0..0xF_FFE0 + stub.len()].copy_from_slice(stub);
+        // At 2000:0000 (phys 20000): MOV AX, 0x1234
+        bus.mem[0x2_0000..0x2_0003].copy_from_slice(&[0xB8, 0x34, 0x12]);
+
+        let mut cpu = V30mz::new();
+        cpu.sreg[seg::CS] = 0xFFFE;
+        cpu.ip = 0x0000;
+        cpu.step(&mut bus); // MOV AL, 0x0E
+        cpu.step(&mut bus); // OUT 0xC0, AL (unmaps segment 0xF!)
+        assert!(bus.switched);
+        cpu.step(&mut bus); // JMP FAR 2000:0000 fetched from prefetch queue
+        assert_eq!(cpu.sreg[seg::CS], 0x2000);
+        assert_eq!(cpu.ip, 0x0000);
+        cpu.step(&mut bus); // MOV AX, 0x1234 from new target
         assert_eq!(cpu.r16(reg16::AX), 0x1234);
     }
 }

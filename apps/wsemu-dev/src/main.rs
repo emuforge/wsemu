@@ -234,13 +234,48 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        "trace" => {
+            let mut ws = WonderSwan::load(&data).expect("load");
+            let steps = frames; // reuse 3rd arg as instruction count
+            for i in 0..steps {
+                let cs = ws.cpu.sreg[seg::CS];
+                let ip = ws.cpu.ip;
+                let phys = wsemu_core::cpu::V30mz::phys(cs, ip);
+                let b0 = ws.hw.read_mem(phys);
+                let b1 = ws.hw.read_mem((phys + 1) & 0xF_FFFF);
+                let b2 = ws.hw.read_mem((phys + 2) & 0xF_FFFF);
+                let b3 = ws.hw.read_mem((phys + 3) & 0xF_FFFF);
+                println!(
+                    "{i:4}: {cs:04X}:{ip:04X} [{b0:02X} {b1:02X} {b2:02X} {b3:02X}] AX={:04X} BX={:04X} CX={:04X} DX={:04X} SP={:04X} DS={:04X} ES={:04X} FL={:04X}",
+                    ws.cpu.gpr[0],
+                    ws.cpu.gpr[3],
+                    ws.cpu.gpr[1],
+                    ws.cpu.gpr[2],
+                    ws.cpu.gpr[4],
+                    ws.cpu.sreg[seg::DS],
+                    ws.cpu.sreg[seg::ES],
+                    ws.cpu.flags,
+                );
+                let cyc = ws.cpu.step(&mut ws.hw);
+                let stall = ws.hw.dma_stall_cycles;
+                ws.hw.dma_stall_cycles = 0;
+                ws.hw.tick(cyc + stall);
+            }
+            ExitCode::SUCCESS
+        }
         "diag" => {
             let mut ws = WonderSwan::load(&data).expect("load");
             for f in 0..frames {
                 ws.run_frame(script_input(f));
             }
+            let code_phys = wsemu_core::cpu::V30mz::phys(ws.cpu.sreg[seg::CS], ws.cpu.ip);
+            let mut op_bytes = String::new();
+            for i in 0..16u32 {
+                let b = ws.hw.read_mem((code_phys + i) & 0xF_FFFF);
+                op_bytes.push_str(&format!("{b:02X} "));
+            }
             println!(
-                "CPU CS:IP={:04X}:{:04X} SS:SP={:04X}:{:04X} DS={:04X} ES={:04X} FLAGS={:04X} HLT={}",
+                "CPU CS:IP={:04X}:{:04X} (phys={code_phys:05X}) SS:SP={:04X}:{:04X} DS={:04X} ES={:04X} FLAGS={:04X} HLT={}",
                 ws.cpu.sreg[seg::CS],
                 ws.cpu.ip,
                 ws.cpu.sreg[seg::SS],
@@ -249,6 +284,26 @@ fn main() -> ExitCode {
                 ws.cpu.sreg[seg::ES],
                 ws.cpu.flags,
                 ws.cpu.halted,
+            );
+            println!(
+                "GPR AX={:04X} BX={:04X} CX={:04X} DX={:04X} SI={:04X} DI={:04X} BP={:04X} code=[{}]",
+                ws.cpu.gpr[0],
+                ws.cpu.gpr[3],
+                ws.cpu.gpr[1],
+                ws.cpu.gpr[2],
+                ws.cpu.gpr[6],
+                ws.cpu.gpr[7],
+                ws.cpu.gpr[5],
+                op_bytes.trim_end(),
+            );
+            println!(
+                "SYS ctrl1={:02X} ser_ctrl={:02X} key_sel={:02X} shades={:02X?} bg={:02X} pal0..4={:02X?}",
+                ws.hw.sys_ctrl1,
+                ws.hw.ser_ctrl,
+                ws.hw.key_select,
+                ws.hw.display.mono_shades,
+                ws.hw.display.bg_color,
+                &ws.hw.display.mono_palettes[..8],
             );
             println!(
                 "IRQ base={:02X} en={:02X} st={:02X} TMR ctrl={:02X} hb={}/{} vb={}/{}",
