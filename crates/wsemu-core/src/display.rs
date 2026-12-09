@@ -87,6 +87,13 @@ pub struct Display {
     pub oam_latch: [u8; 512],
     /// Native 224×144 RGBA8888 output framebuffer.
     pub framebuffer: Vec<u8>,
+
+    // Derived palette caches (rebuilt lazily when registers or palette RAM change; not serialized).
+    mono_shade_rgba_cache: [[u8; 4]; 8],
+    mono_pal_rgba_cache: [[[u8; 4]; 16]; 16],
+    color_pal_rgba_cache: [[[u8; 4]; 16]; 16],
+    mono_pal_dirty: bool,
+    color_pal_dirty: bool,
 }
 
 impl Default for Display {
@@ -121,12 +128,30 @@ impl Display {
             video_mode_reg: 0,
             oam_latch: [0; 512],
             framebuffer: vec![0xFF; SCREEN_WIDTH * SCREEN_HEIGHT * 4],
+            mono_shade_rgba_cache: [[0; 4]; 8],
+            mono_pal_rgba_cache: [[[0; 4]; 16]; 16],
+            color_pal_rgba_cache: [[[0; 4]; 16]; 16],
+            mono_pal_dirty: true,
+            color_pal_dirty: true,
         }
     }
 
     /// Reset display registers to power-on state.
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Mark both palette caches dirty (called after savestate load or RAM reset).
+    #[inline]
+    pub fn invalidate_palettes(&mut self) {
+        self.mono_pal_dirty = true;
+        self.color_pal_dirty = true;
+    }
+
+    /// Mark WSC colour palette RAM (`0xFE00..=0xFFFF`) dirty on write.
+    #[inline]
+    pub fn mark_color_palette_dirty(&mut self) {
+        self.color_pal_dirty = true;
     }
 
     /// True if WSC colour mode (`0x60` bit 7) is enabled.
@@ -197,9 +222,21 @@ impl Display {
             0x16 => self.lcd_vtotal = val.max(144),
             0x17 => self.lcd_vsync = val,
             0x1A => self.lcd_seg = val,
-            0x1C..=0x1F => self.mono_shades[usize::from(port - 0x1C)] = val,
-            0x20..=0x3F => self.mono_palettes[usize::from(port - 0x20)] = val,
-            0x60 if is_wsc_hardware => self.video_mode_reg = val & 0xE0,
+            0x1C..=0x1F => {
+                self.mono_shades[usize::from(port - 0x1C)] = val;
+                self.mono_pal_dirty = true;
+            }
+            0x20..=0x3F => {
+                self.mono_palettes[usize::from(port - 0x20)] = val;
+                self.mono_pal_dirty = true;
+            }
+            0x60 if is_wsc_hardware => {
+                let next = val & 0xE0;
+                if next != self.video_mode_reg {
+                    self.video_mode_reg = next;
+                    self.color_pal_dirty = true;
+                }
+            }
             _ => {}
         }
     }
@@ -213,8 +250,55 @@ impl Display {
             usize::from(self.spr_base & 0x1F) << 9
         };
         let ram_mask = if self.is_color_mode() { 0xFFFF } else { 0x3FFF };
-        for i in 0..512 {
-            self.oam_latch[i] = ram[(base + i) & ram_mask];
+        if (base & ram_mask) + 512 <= ram_mask + 1 {
+            let start = base & ram_mask;
+            self.oam_latch.copy_from_slice(&ram[start..start + 512]);
+        } else {
+            for i in 0..512 {
+                self.oam_latch[i] = ram[(base + i) & ram_mask];
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_palettes(&mut self, ram: &[u8], mode: VideoMode) {
+        match mode {
+            VideoMode::Mono2bpp => {
+                if self.mono_pal_dirty {
+                    for s in 0..8usize {
+                        let reg = self.mono_shades[s >> 1];
+                        let val = if s & 1 == 0 { reg & 0x0F } else { reg >> 4 };
+                        let lum = 255u8 - val * 17;
+                        self.mono_shade_rgba_cache[s] = [lum, lum, lum, 0xFF];
+                    }
+                    for pal in 0..16usize {
+                        let b0 = self.mono_palettes[pal * 2];
+                        let b1 = self.mono_palettes[pal * 2 + 1];
+                        self.mono_pal_rgba_cache[pal][0] =
+                            self.mono_shade_rgba_cache[usize::from(b0 & 0x07)];
+                        self.mono_pal_rgba_cache[pal][1] =
+                            self.mono_shade_rgba_cache[usize::from((b0 >> 4) & 0x07)];
+                        self.mono_pal_rgba_cache[pal][2] =
+                            self.mono_shade_rgba_cache[usize::from(b1 & 0x07)];
+                        self.mono_pal_rgba_cache[pal][3] =
+                            self.mono_shade_rgba_cache[usize::from((b1 >> 4) & 0x07)];
+                    }
+                    self.mono_pal_dirty = false;
+                }
+            }
+            VideoMode::Color2bpp | VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => {
+                if self.color_pal_dirty {
+                    let pal_ram = &ram[0xFE00..0x1_0000];
+                    for (i, pair) in pal_ram.as_chunks::<2>().0.iter().enumerate() {
+                        let entry = u16::from_le_bytes(*pair);
+                        let r = ((entry >> 8) & 0x0F) as u8 * 17;
+                        let g = ((entry >> 4) & 0x0F) as u8 * 17;
+                        let b = (entry & 0x0F) as u8 * 17;
+                        self.color_pal_rgba_cache[i >> 4][i & 0x0F] = [r, g, b, 0xFF];
+                    }
+                    self.color_pal_dirty = false;
+                }
+            }
         }
     }
 
@@ -225,24 +309,27 @@ impl Display {
         }
         let row_off = y * SCREEN_WIDTH * 4;
         if self.lcd_ctrl & 0x01 == 0 {
-            // LCD off: blank light grey/off-white reflective panel.
-            for px in 0..SCREEN_WIDTH {
-                let o = row_off + px * 4;
-                self.framebuffer[o] = 0xE8;
-                self.framebuffer[o + 1] = 0xEC;
-                self.framebuffer[o + 2] = 0xE8;
-                self.framebuffer[o + 3] = 0xFF;
+            let row = &mut self.framebuffer[row_off..row_off + SCREEN_WIDTH * 4];
+            for px in row.as_chunks_mut::<4>().0 {
+                *px = [0xE8, 0xEC, 0xE8, 0xFF];
             }
             return;
         }
 
         let mode = self.video_mode();
-        let ram_mask = if self.is_color_mode() { 0xFFFF } else { 0x3FFF };
-        let bg_rgba = self.backdrop_rgba(ram, mode);
+        self.ensure_palettes(ram, mode);
+
+        let bg_rgba = match mode {
+            VideoMode::Mono2bpp => self.mono_shade_rgba_cache[usize::from(self.bg_color & 0x07)],
+            VideoMode::Color2bpp | VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => {
+                let bg = usize::from(self.bg_color);
+                self.color_pal_rgba_cache[bg >> 4][bg & 0x0F]
+            }
+        };
 
         let mut line_rgba = [bg_rgba; SCREEN_WIDTH];
-        // Track whether Screen 2 drew an opaque pixel at x (for sprite behind-Scr2 priority).
         let mut scr2_opaque = [false; SCREEN_WIDTH];
+        let ram_mask = if self.is_color_mode() { 0xFFFF } else { 0x3FFF };
 
         // 1. Screen 1 (Background)
         if self.disp_ctrl & 0x01 != 0 {
@@ -291,10 +378,8 @@ impl Display {
             self.draw_sprites_line(y, ram, ram_mask, mode, &scr2_opaque, &mut line_rgba);
         }
 
-        for (x, rgba) in line_rgba.iter().enumerate() {
-            let o = row_off + x * 4;
-            self.framebuffer[o..o + 4].copy_from_slice(rgba);
-        }
+        let dst_row = self.framebuffer[row_off..row_off + SCREEN_WIDTH * 4].as_chunks_mut::<4>().0;
+        dst_row.copy_from_slice(&line_rgba);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -315,44 +400,137 @@ impl Display {
         let win_out = self.disp_ctrl & 0x10 != 0;
         let wy = y as u8;
         let in_win_y = wy >= self.scr2_win[1] && wy <= self.scr2_win[3];
+        if win_en && !win_out && !in_win_y {
+            // Inside-only window does not intersect this scanline: skip entire layer.
+            return;
+        }
+        // When `win_out` is set and `!in_win_y`, every pixel on this scanline is
+        // outside the window, so no per-pixel window check is needed.
+        let effective_win = win_en && in_win_y;
+        let win_x0 = self.scr2_win[0];
+        let win_x1 = self.scr2_win[2];
 
         let map_y = y.wrapping_add(usize::from(scroll_y)) & 0xFF;
-        let tile_y = map_y >> 3;
+        let tile_row_base = map_base + (map_y >> 3) * 64;
         let fine_y = map_y & 7;
-
-        for x in 0..SCREEN_WIDTH {
-            if win_en {
-                let wx = x as u8;
-                let inside = in_win_y && wx >= self.scr2_win[0] && wx <= self.scr2_win[2];
-                if (!win_out && !inside) || (win_out && inside) {
-                    continue;
-                }
+        let color_mode = self.is_color_mode();
+        let pal_table = match mode {
+            VideoMode::Mono2bpp => &self.mono_pal_rgba_cache,
+            VideoMode::Color2bpp | VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => {
+                &self.color_pal_rgba_cache
             }
+        };
+        let is_4bpp = matches!(mode, VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked);
 
-            let map_x = x.wrapping_add(usize::from(scroll_x)) & 0xFF;
-            let tile_x = map_x >> 3;
-            let fine_x = map_x & 7;
+        // Walk the scanline tile-by-tile (28 or 29 tiles per 224-pixel line).
+        let mut screen_x = 0usize;
+        let mut map_x = usize::from(scroll_x);
 
-            let entry_addr = (map_base + ((tile_y * 32 + tile_x) * 2)) & ram_mask;
-            let attr = u16::from_le_bytes([ram[entry_addr], ram[(entry_addr + 1) & ram_mask]]);
+        while screen_x < SCREEN_WIDTH {
+            let tile_x = (map_x >> 3) & 31;
+            let start_fine_x = map_x & 7;
+            let span = (8 - start_fine_x).min(SCREEN_WIDTH - screen_x);
+
+            let entry_addr = (tile_row_base + tile_x * 2) & ram_mask;
+            let attr = u16::from_le_bytes([ram[entry_addr], ram[entry_addr + 1]]);
 
             let tile_idx = usize::from(attr & 0x01FF);
             let palette = usize::from((attr >> 9) & 0x0F);
-            let bank = if self.is_color_mode() { usize::from((attr >> 13) & 1) } else { 0 };
+            let bank = if color_mode { usize::from((attr >> 13) & 1) } else { 0 };
             let hflip = attr & 0x4000 != 0;
             let vflip = attr & 0x8000 != 0;
-
-            let px = if hflip { 7 - fine_x } else { fine_x };
             let py = if vflip { 7 - fine_y } else { fine_y };
-            let color_idx = fetch_tile_pixel(ram, ram_mask, mode, bank, tile_idx, px, py);
 
-            if is_transparent(mode, palette, color_idx) {
+            let zero_transparent = is_4bpp || (palette & 4) != 0;
+
+            let pixels = decode_tile_row(ram, ram_mask, mode, bank, tile_idx, py, hflip);
+            if zero_transparent && u64::from_ne_bytes(pixels) == 0 {
+                screen_x += span;
+                map_x = (map_x + span) & 0xFF;
                 continue;
             }
-            line_rgba[x] = self.palette_rgba(ram, mode, palette, color_idx);
-            if let Some(ref mut mask) = scr2_opaque {
-                mask[x] = true;
+
+            let pal = &pal_table[palette];
+            let dst = &mut line_rgba[screen_x..screen_x + span];
+            let src = &pixels[start_fine_x..start_fine_x + span];
+
+            if !effective_win {
+                if !zero_transparent {
+                    if let Some(ref mut mask) = scr2_opaque {
+                        let dst_mask = &mut mask[screen_x..screen_x + span];
+                        for ((out_px, out_m), &c) in
+                            dst.iter_mut().zip(dst_mask.iter_mut()).zip(src.iter())
+                        {
+                            *out_px = pal[usize::from(c & 0x0F)];
+                            *out_m = true;
+                        }
+                    } else if span == 8 {
+                        let out: &mut [[u8; 4]; 8] = dst.try_into().unwrap();
+                        for i in 0..8 {
+                            out[i] = pal[usize::from(pixels[i] & 0x0F)];
+                        }
+                    } else {
+                        for (out_px, &c) in dst.iter_mut().zip(src.iter()) {
+                            *out_px = pal[usize::from(c & 0x0F)];
+                        }
+                    }
+                } else if let Some(ref mut mask) = scr2_opaque {
+                    let dst_mask = &mut mask[screen_x..screen_x + span];
+                    if span == 8 {
+                        let out: &mut [[u8; 4]; 8] = dst.try_into().unwrap();
+                        let out_m: &mut [bool; 8] = dst_mask.try_into().unwrap();
+                        for i in 0..8 {
+                            let c = pixels[i];
+                            if c != 0 {
+                                out[i] = pal[usize::from(c & 0x0F)];
+                                out_m[i] = true;
+                            }
+                        }
+                    } else {
+                        for ((out_px, out_m), &c) in
+                            dst.iter_mut().zip(dst_mask.iter_mut()).zip(src.iter())
+                        {
+                            if c != 0 {
+                                *out_px = pal[usize::from(c & 0x0F)];
+                                *out_m = true;
+                            }
+                        }
+                    }
+                } else if span == 8 {
+                    let out: &mut [[u8; 4]; 8] = dst.try_into().unwrap();
+                    for i in 0..8 {
+                        let c = pixels[i];
+                        if c != 0 {
+                            out[i] = pal[usize::from(c & 0x0F)];
+                        }
+                    }
+                } else {
+                    for (out_px, &c) in dst.iter_mut().zip(src.iter()) {
+                        if c != 0 {
+                            *out_px = pal[usize::from(c & 0x0F)];
+                        }
+                    }
+                }
+            } else {
+                for (i, &c) in src.iter().enumerate() {
+                    let sx = screen_x + i;
+                    let wx = sx as u8;
+                    let inside = wx >= win_x0 && wx <= win_x1;
+                    if (!win_out && !inside) || (win_out && inside) {
+                        continue;
+                    }
+                    if zero_transparent && c == 0 {
+                        continue;
+                    }
+                    dst[i] = pal[usize::from(c & 0x0F)];
+                    if let Some(ref mut mask) = scr2_opaque {
+                        mask[sx] = true;
+                    }
+                }
             }
+
+            screen_x += span;
+            map_x = (map_x + span) & 0xFF;
         }
     }
 
@@ -368,6 +546,8 @@ impl Display {
         let spr_win_en = self.disp_ctrl & 0x08 != 0;
         let wy = y as u8;
         let in_win_y = wy >= self.spr_win[1] && wy <= self.spr_win[3];
+        let win_x0 = self.spr_win[0];
+        let win_x1 = self.spr_win[2];
 
         // Collect up to 32 sprites intersecting scanline `y` in order from `spr_first`.
         let count = usize::from(self.spr_count).min(128);
@@ -377,8 +557,7 @@ impl Display {
         for i in 0..count {
             let idx = (usize::from(self.spr_first) + i) & 0x7F;
             let sy = self.oam_latch[idx * 4 + 2];
-            let dy = wy.wrapping_sub(sy);
-            if dy < 8 {
+            if wy.wrapping_sub(sy) < 8 {
                 active[active_len] = idx;
                 active_len += 1;
                 if active_len == 32 {
@@ -405,7 +584,25 @@ impl Display {
             let dy = usize::from(wy.wrapping_sub(sy));
             let py = if vflip { 7 - dy } else { dy };
 
-            for dx in 0..8usize {
+            let pixels = decode_tile_row(ram, ram_mask, mode, 0, tile_idx, py, hflip);
+            let zero_transparent = match mode {
+                VideoMode::Mono2bpp | VideoMode::Color2bpp => (palette & 4) != 0,
+                VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => true,
+            };
+            if zero_transparent && u64::from_ne_bytes(pixels) == 0 {
+                continue;
+            }
+            let pal = match mode {
+                VideoMode::Mono2bpp => &self.mono_pal_rgba_cache[palette],
+                VideoMode::Color2bpp | VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => {
+                    &self.color_pal_rgba_cache[palette]
+                }
+            };
+
+            for (dx, &color_idx) in pixels.iter().enumerate() {
+                if zero_transparent && color_idx == 0 {
+                    continue;
+                }
                 let screen_x = usize::from(sx.wrapping_add(dx as u8));
                 if screen_x >= SCREEN_WIDTH {
                     continue;
@@ -415,56 +612,16 @@ impl Display {
                 }
                 if spr_win_en {
                     let wx = screen_x as u8;
-                    let inside = in_win_y && wx >= self.spr_win[0] && wx <= self.spr_win[2];
+                    let inside = in_win_y && wx >= win_x0 && wx <= win_x1;
                     // Bit 12 matches Screen 2 window bit 4:
                     // 0 = draw only inside window, 1 = draw only outside window.
                     if (clip_outside && inside) || (!clip_outside && !inside) {
                         continue;
                     }
                 }
-                let px = if hflip { 7 - dx } else { dx };
-                let color_idx = fetch_tile_pixel(ram, ram_mask, mode, 0, tile_idx, px, py);
-                if is_transparent(mode, palette, color_idx) {
-                    continue;
-                }
-                line_rgba[screen_x] = self.palette_rgba(ram, mode, palette, color_idx);
+                line_rgba[screen_x] = pal[usize::from(color_idx & 0x0F)];
             }
         }
-    }
-
-    fn backdrop_rgba(&self, ram: &[u8], mode: VideoMode) -> [u8; 4] {
-        match mode {
-            VideoMode::Mono2bpp => self.mono_shade_rgba(usize::from(self.bg_color & 0x07)),
-            VideoMode::Color2bpp | VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => {
-                let pal = usize::from((self.bg_color >> 4) & 0x0F);
-                let col = usize::from(self.bg_color & 0x0F);
-                color_ram_rgba(ram, pal, col)
-            }
-        }
-    }
-
-    fn palette_rgba(&self, ram: &[u8], mode: VideoMode, palette: usize, color: u8) -> [u8; 4] {
-        match mode {
-            VideoMode::Mono2bpp => {
-                let pal_byte = self.mono_palettes[palette * 2 + usize::from(color >> 1)];
-                let shade_idx =
-                    if color & 1 == 0 { pal_byte & 0x07 } else { (pal_byte >> 4) & 0x07 };
-                self.mono_shade_rgba(usize::from(shade_idx))
-            }
-            VideoMode::Color2bpp | VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => {
-                color_ram_rgba(ram, palette, usize::from(color))
-            }
-        }
-    }
-
-    /// Convert a 3-bit mono shade LUT index (`0..=7`) to an RGBA8888 colour.
-    /// On the reflective WonderSwan LCD, shade `0` is lightest and `15` is darkest.
-    #[inline]
-    fn mono_shade_rgba(&self, shade_idx: usize) -> [u8; 4] {
-        let reg = self.mono_shades[(shade_idx >> 1) & 3];
-        let val = if shade_idx & 1 == 0 { reg & 0x0F } else { (reg >> 4) & 0x0F };
-        let lum = 255u8 - (val * 17);
-        [lum, lum, lum, 0xFF]
     }
 
     /// Write the framebuffer into `dst` (RGBA8888) in either horizontal
@@ -479,15 +636,14 @@ impl Display {
                 // Rotate 90° counter-clockwise: (x, y) -> (y, SCREEN_WIDTH - 1 - x)
                 // Output dimensions: width = SCREEN_HEIGHT (144), height = SCREEN_WIDTH (224).
                 let out_w = SCREEN_HEIGHT;
+                let src_px = self.framebuffer.as_chunks::<4>().0;
+                let dst_px = dst.as_chunks_mut::<4>().0;
                 for y in 0..SCREEN_HEIGHT {
-                    for x in 0..SCREEN_WIDTH {
-                        let src_o = (y * SCREEN_WIDTH + x) * 4;
-                        let dst_x = y;
-                        let dst_y = SCREEN_WIDTH - 1 - x;
-                        let dst_o = (dst_y * out_w + dst_x) * 4;
-                        if dst_o + 4 <= dst.len() {
-                            dst[dst_o..dst_o + 4]
-                                .copy_from_slice(&self.framebuffer[src_o..src_o + 4]);
+                    let row = &src_px[y * SCREEN_WIDTH..(y + 1) * SCREEN_WIDTH];
+                    for (x, &rgba) in row.iter().enumerate() {
+                        let dst_idx = (SCREEN_WIDTH - 1 - x) * out_w + y;
+                        if dst_idx < dst_px.len() {
+                            dst_px[dst_idx] = rgba;
                         }
                     }
                 }
@@ -496,69 +652,87 @@ impl Display {
     }
 }
 
-/// On WonderSwan, in 2bpp modes (both mono and WSC 2bpp), colour index `0` is
-/// transparent ONLY for palettes `4..=7` and `12..=15` (`palette & 4 != 0`),
-/// and opaque for palettes `0..=3` and `8..=11`. In 4bpp modes, colour index `0`
-/// is always transparent.
-#[inline]
-const fn is_transparent(mode: VideoMode, palette: usize, color_idx: u8) -> bool {
-    if color_idx != 0 {
-        return false;
+/// Precomputed 8-pixel planar bit-spreading table (normal order: bit 7 -> byte 0).
+const PLANAR_LUT: [u64; 256] = build_planar_lut(false);
+/// Precomputed 8-pixel planar bit-spreading table (horizontal flip: bit 0 -> byte 0).
+const PLANAR_LUT_FLIP: [u64; 256] = build_planar_lut(true);
+
+const fn build_planar_lut(flip: bool) -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut word = 0u64;
+        let mut i = 0usize;
+        while i < 8 {
+            let shift = if flip { i } else { 7 - i };
+            let bit = ((b >> shift) & 1) as u64;
+            word |= bit << (i * 8);
+            i += 1;
+        }
+        table[b] = word;
+        b += 1;
     }
-    match mode {
-        VideoMode::Mono2bpp | VideoMode::Color2bpp => (palette & 4) != 0,
-        VideoMode::Color4bppPlanar | VideoMode::Color4bppPacked => true,
-    }
+    table
 }
 
-/// Fetch one pixel colour index (`0..=3` in 2bpp, `0..=15` in 4bpp) from tile RAM.
-#[inline]
-fn fetch_tile_pixel(
+/// Decode all 8 colour indices of one tile row at once (applying `hflip` when set).
+#[inline(always)]
+fn decode_tile_row(
     ram: &[u8],
     ram_mask: usize,
     mode: VideoMode,
     bank: usize,
     tile_idx: usize,
-    px: usize,
     py: usize,
-) -> u8 {
+    hflip: bool,
+) -> [u8; 8] {
     match mode {
         VideoMode::Mono2bpp | VideoMode::Color2bpp => {
             let base = if bank == 0 { 0x2000 } else { 0x4000 };
             let off = (base + tile_idx * 16 + py * 2) & ram_mask;
-            let shift = 7 - px;
-            let b0 = (ram[off] >> shift) & 1;
-            let b1 = (ram[(off + 1) & ram_mask] >> shift) & 1;
-            b0 | (b1 << 1)
+            let p0 = ram[off];
+            let p1 = ram[off + 1];
+            if (p0 | p1) == 0 {
+                return [0; 8];
+            }
+            let tbl = if hflip { &PLANAR_LUT_FLIP } else { &PLANAR_LUT };
+            let word = tbl[usize::from(p0)] | (tbl[usize::from(p1)] << 1);
+            word.to_le_bytes()
         }
         VideoMode::Color4bppPlanar => {
             let base = if bank == 0 { 0x4000 } else { 0x8000 };
             let off = (base + tile_idx * 32 + py * 4) & ram_mask;
-            let shift = 7 - px;
-            let b0 = (ram[off] >> shift) & 1;
-            let b1 = (ram[(off + 1) & ram_mask] >> shift) & 1;
-            let b2 = (ram[(off + 2) & ram_mask] >> shift) & 1;
-            let b3 = (ram[(off + 3) & ram_mask] >> shift) & 1;
-            b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+            let p0 = ram[off];
+            let p1 = ram[off + 1];
+            let p2 = ram[off + 2];
+            let p3 = ram[off + 3];
+            if (p0 | p1 | p2 | p3) == 0 {
+                return [0; 8];
+            }
+            let tbl = if hflip { &PLANAR_LUT_FLIP } else { &PLANAR_LUT };
+            let word = tbl[usize::from(p0)]
+                | (tbl[usize::from(p1)] << 1)
+                | (tbl[usize::from(p2)] << 2)
+                | (tbl[usize::from(p3)] << 3);
+            word.to_le_bytes()
         }
         VideoMode::Color4bppPacked => {
             let base = if bank == 0 { 0x4000 } else { 0x8000 };
-            let off = (base + tile_idx * 32 + py * 4 + (px >> 1)) & ram_mask;
-            let byte = ram[off];
-            if px & 1 == 0 { byte >> 4 } else { byte & 0x0F }
+            let off = (base + tile_idx * 32 + py * 4) & ram_mask;
+            let b0 = ram[off];
+            let b1 = ram[off + 1];
+            let b2 = ram[off + 2];
+            let b3 = ram[off + 3];
+            if (b0 | b1 | b2 | b3) == 0 {
+                return [0; 8];
+            }
+            if !hflip {
+                [b0 >> 4, b0 & 0x0F, b1 >> 4, b1 & 0x0F, b2 >> 4, b2 & 0x0F, b3 >> 4, b3 & 0x0F]
+            } else {
+                [b3 & 0x0F, b3 >> 4, b2 & 0x0F, b2 >> 4, b1 & 0x0F, b1 >> 4, b0 & 0x0F, b0 >> 4]
+            }
         }
     }
-}
-
-/// Decode one 12-bit RGB entry (`0000 RRRR GGGG BBBB`) from WSC palette RAM (`0xFE00..=0xFFFF`).
-#[inline]
-fn color_ram_rgba(ram: &[u8], palette: usize, color: usize) -> [u8; 4] {
-    let off = 0xFE00 + (palette & 0x0F) * 32 + (color & 0x0F) * 2;
-    let entry = u16::from_le_bytes([ram[off], ram[off + 1]]);
-    let r = ((entry >> 8) & 0x0F) as u8 * 17;
-    let g = ((entry >> 4) & 0x0F) as u8 * 17;
-    let b = (entry & 0x0F) as u8 * 17;
-    [r, g, b, 0xFF]
 }
 
 #[cfg(test)]
@@ -581,6 +755,7 @@ mod tests {
         ram[0xFE00 + 3] = 0x0F;
         ram[0xFE00 + 8 * 32 + 4] = 0x0F;
         ram[0xFE00 + 8 * 32 + 5] = 0x00;
+        disp.mark_color_palette_dirty();
 
         // Tile 1 at 0x4000 + 32: row 0 pixels 0..1 = 0x11 (colour 1)
         ram[0x4000 + 32] = 0x11;
@@ -618,6 +793,7 @@ mod tests {
         // Palette 0 colour 1 = green (0x00F0), backdrop = black (0x0000)
         ram[0xFE00 + 2] = 0xF0;
         ram[0xFE00 + 3] = 0x00;
+        disp.mark_color_palette_dirty();
         // Tile 1 row 0 = all colour 1
         ram[0x4000 + 32..0x4000 + 36].fill(0x11);
         ram[0x1000] = 1;
@@ -655,6 +831,7 @@ mod tests {
         ram[0xFE00 + 8 * 32 + 3] = 0x0F;
         ram[0xFE00 + 8 * 32 + 4] = 0xF0;
         ram[0xFE00 + 8 * 32 + 5] = 0x00;
+        disp.mark_color_palette_dirty();
 
         // Tile 1 = all colour 1, Tile 2 = all colour 2
         ram[0x4000 + 32..0x4000 + 36].fill(0x11);
@@ -679,5 +856,68 @@ mod tests {
         assert_eq!(&disp.framebuffer[4 * 4..4 * 4 + 4], &[0xFF, 0x00, 0x00, 0xFF]);
         // x=8 (outside window): sprite 0 (red) clipped, sprite 1 (green) visible
         assert_eq!(&disp.framebuffer[8 * 4..8 * 4 + 4], &[0x00, 0xFF, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn planar_lut_matches_reference_bit_extraction() {
+        let mut ram = vec![0u8; 65_536];
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        for b in &mut ram[0x2000..0xC000] {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (seed >> 32) as u8;
+        }
+        for mode in [
+            VideoMode::Mono2bpp,
+            VideoMode::Color2bpp,
+            VideoMode::Color4bppPlanar,
+            VideoMode::Color4bppPacked,
+        ] {
+            let ram_mask = if matches!(mode, VideoMode::Mono2bpp) { 0x3FFF } else { 0xFFFF };
+            for bank in 0..=1usize {
+                if matches!(mode, VideoMode::Mono2bpp) && bank == 1 {
+                    continue;
+                }
+                for tile in [0usize, 1, 17, 255, 511] {
+                    for py in 0..8usize {
+                        for hflip in [false, true] {
+                            let got = decode_tile_row(&ram, ram_mask, mode, bank, tile, py, hflip);
+                            let mut want = [0u8; 8];
+                            for (i, slot) in want.iter_mut().enumerate() {
+                                let px = if hflip { 7 - i } else { i };
+                                *slot = match mode {
+                                    VideoMode::Mono2bpp | VideoMode::Color2bpp => {
+                                        let base = if bank == 0 { 0x2000 } else { 0x4000 };
+                                        let off = (base + tile * 16 + py * 2) & ram_mask;
+                                        let shift = 7 - px;
+                                        ((ram[off] >> shift) & 1)
+                                            | (((ram[(off + 1) & ram_mask] >> shift) & 1) << 1)
+                                    }
+                                    VideoMode::Color4bppPlanar => {
+                                        let base = if bank == 0 { 0x4000 } else { 0x8000 };
+                                        let off = (base + tile * 32 + py * 4) & ram_mask;
+                                        let shift = 7 - px;
+                                        ((ram[off] >> shift) & 1)
+                                            | (((ram[(off + 1) & ram_mask] >> shift) & 1) << 1)
+                                            | (((ram[(off + 2) & ram_mask] >> shift) & 1) << 2)
+                                            | (((ram[(off + 3) & ram_mask] >> shift) & 1) << 3)
+                                    }
+                                    VideoMode::Color4bppPacked => {
+                                        let base = if bank == 0 { 0x4000 } else { 0x8000 };
+                                        let off =
+                                            (base + tile * 32 + py * 4 + (px >> 1)) & ram_mask;
+                                        let byte = ram[off];
+                                        if px & 1 == 0 { byte >> 4 } else { byte & 0x0F }
+                                    }
+                                };
+                            }
+                            assert_eq!(
+                                got, want,
+                                "mode={mode:?} bank={bank} tile={tile} py={py} hflip={hflip}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

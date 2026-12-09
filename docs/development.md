@@ -40,11 +40,11 @@ cargo build --release -p wsemu-wasm --target wasm32-unknown-unknown
 
 ## Without a window (`wsemu-dev`)
 
-`wsemu-dev` runs cartridges headlessly for testing, timing, and debugging:
+`wsemu-dev` runs cartridges headlessly for testing, timing (see [Performance](performance.md)), and debugging:
 
 ```
-cargo run --release -p wsemu-dev -- run    /path/to/game.wsc 180
-cargo run --release -p wsemu-dev -- core   /path/to/game.wsc 180
+cargo run --release -p wsemu-dev -- run    /path/to/game.wsc 180   # run + per-frame pic/snd/ram hashes
+cargo run --release -p wsemu-dev -- core   /path/to/game.wsc 180   # pure core timing (no per-frame hashing)
 cargo run --release -p wsemu-dev -- verify /path/to/game.wsc 180
 cargo run --release -p wsemu-dev -- reload /path/to/game.wsc 180
 cargo run --release -p wsemu-dev -- shot   /path/to/game.wsc 180 shot.ppm

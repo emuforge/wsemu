@@ -171,6 +171,8 @@ impl WonderSwan {
 
     /// Serialize the full mutable machine state into a checksummed `forge-state` blob.
     pub fn save_state(&mut self) -> Vec<u8> {
+        self.hw.flush_audio();
+        self.hw.flush_rtc();
         let mut io = StateIo::save();
         self.visit_state(&mut io);
         forge_state::pack(EMULATOR_ID, &self.rom_sha1, &io.into_bytes())
@@ -198,6 +200,11 @@ impl WonderSwan {
         if candidate.hw.display.lcd_vtotal < 144 {
             candidate.hw.display.lcd_vtotal = 144;
         }
+        candidate.hw.cart.rebuild_seg_table();
+        candidate.hw.display.invalidate_palettes();
+        candidate.hw.audio.invalidate_cache();
+        candidate.hw.audio_pending = 0;
+        candidate.hw.rtc_pending = 0;
         *self = candidate;
         Ok(())
     }

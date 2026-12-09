@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     };
 
     match cmd {
-        "run" | "core" => {
+        "run" => {
             let mut ws = match WonderSwan::load(&data) {
                 Ok(w) => w,
                 Err(e) => {
@@ -130,6 +130,36 @@ fn main() -> ExitCode {
                 us,
                 pic_hash,
                 snd_hash,
+                ws.ram_hash(),
+            );
+            ExitCode::SUCCESS
+        }
+        "core" => {
+            let mut ws = match WonderSwan::load(&data) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("load error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t0 = Instant::now();
+            for f in 0..frames {
+                ws.run_frame(script_input(f));
+            }
+            let elapsed = t0.elapsed();
+            let us = elapsed.as_secs_f64() * 1e6 / frames.max(1) as f64;
+            let pic_hash = fnv1a(ws.framebuffer());
+            println!(
+                "ok color={} orient={:?} cs:ip={:04X}:{:04X} frames={} disp={:02X} vmode={:?} us={:.1} pic={:016x} ram={:016x}",
+                ws.is_color_hardware(),
+                ws.orientation(),
+                ws.cpu.sreg[seg::CS],
+                ws.cpu.ip,
+                frames,
+                ws.hw.display.disp_ctrl,
+                ws.hw.display.video_mode(),
+                us,
+                pic_hash,
                 ws.ram_hash(),
             );
             ExitCode::SUCCESS

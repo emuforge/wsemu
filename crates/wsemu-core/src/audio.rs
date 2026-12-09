@@ -6,6 +6,11 @@
 //! (`0x4A..=0x52`), and WonderSwan Color HyperVoice (`0x64..=0x6B`), downsampled
 //! cleanly to 48 kHz interleaved stereo `i16` PCM.
 //!
+//! Uses exact event-bounded lazy catch-up and cached stereo mixing: while no
+//! oscillator, Sound DMA, sweep, sample boundary, audio register write, or
+//! active wavetable RAM write occurs, `current_mix` is constant and cycles
+//! accumulate with O(1) integer addition.
+//!
 //! Source: WSdev Wiki (<https://ws.nesdev.org/>), "Audio", "Sound DMA", "Hyper Voice".
 
 /// Output audio sample rate in Hz.
@@ -91,6 +96,12 @@ pub struct Audio {
     pub mix_count: u32,
     /// Output stereo PCM samples generated for the current frame (`[L, R, L, R, ...]`).
     pub samples: Vec<i16>,
+
+    // Derived cache (not serialized; invalidated on any state change or load_state).
+    cached_mix: (i32, i32),
+    mix_dirty: bool,
+    /// Cached upper bound on cycles until next audio event (`1..=64`, recomputed on state change).
+    next_event_cycles: u32,
 }
 
 impl Default for Audio {
@@ -132,6 +143,9 @@ impl Audio {
             mix_r: 0,
             mix_count: 0,
             samples: Vec::with_capacity(1400),
+            cached_mix: (0, 0),
+            mix_dirty: true,
+            next_event_cycles: CYCLES_PER_SAMPLE,
         }
     }
 
@@ -143,6 +157,65 @@ impl Audio {
     /// Clear per-frame output buffer before running the next frame.
     pub fn clear_frame_samples(&mut self) {
         self.samples.clear();
+    }
+
+    /// Invalidate cached mix and event bound (called after wavetable RAM write or savestate load).
+    #[inline]
+    pub fn invalidate_cache(&mut self) {
+        self.mix_dirty = true;
+        self.recompute_next_event();
+    }
+
+    /// Return true if `ram_off` lies inside the active 64-byte wavetable window.
+    #[inline]
+    pub const fn touches_wavetable(&self, ram_off: usize, ram_mask: usize) -> bool {
+        let base = (self.wave_base as usize) << 6;
+        ram_off.wrapping_sub(base) & ram_mask < 64
+    }
+
+    /// True if Sound DMA is enabled and actively reading from internal RAM (`< 0x10000`).
+    #[inline]
+    pub const fn sdma_reads_ram(&self) -> bool {
+        (self.sdma_ctrl & 0x80 != 0) && self.sdma_len > 0 && self.sdma_src < 0x1_0000
+    }
+
+    /// Number of master cycles until the earliest audio event (sample boundary,
+    /// active channel oscillator step, Sound DMA byte, or Channel 3 sweep).
+    /// Always `>= 1`.
+    #[inline]
+    pub const fn cycles_to_next_event(&self) -> u32 {
+        self.next_event_cycles
+    }
+
+    /// True when every channel, Sound DMA, and HyperVoice is disabled (output is exact 0).
+    #[inline]
+    pub const fn is_completely_silent(&self) -> bool {
+        (self.ctrl & 0x0F == 0)
+            && (self.sdma_ctrl & 0x80 == 0 || self.sdma_len == 0)
+            && (self.hyper_ctrl & 0x80 == 0)
+    }
+
+    #[inline]
+    fn recompute_next_event(&mut self) {
+        let mut bound = CYCLES_PER_SAMPLE.saturating_sub(self.sample_accum).max(1);
+        if self.sdma_ctrl & 0x80 != 0 && self.sdma_len > 0 {
+            bound = bound.min(self.sdma_timer.max(1));
+        }
+        if (self.ctrl & 0x44) == 0x44 {
+            bound = bound.min(self.sweep_timer.max(1));
+        }
+        let ch_mask = self.ctrl & 0x0F;
+        if ch_mask != 0 && (self.output_ctrl & 0x09 != 0) {
+            for ch in 0..4usize {
+                if ch_mask & (1 << ch) != 0
+                    && !(ch == 1 && (self.ctrl & 0x20 != 0))
+                    && self.vol[ch] != 0
+                {
+                    bound = bound.min(self.ch_timer[ch].max(1));
+                }
+            }
+        }
+        self.next_event_cycles = bound;
     }
 
     /// Read an APU, HyperVoice, or Sound DMA register.
@@ -240,8 +313,10 @@ impl Audio {
             0x90 => self.ctrl = val,
             0x91 => self.output_ctrl = (val & 0x0F) | 0x80,
             0x94 => self.voice_vol = val & 0x0F,
-            _ => {}
+            _ => return,
         }
+        self.mix_dirty = true;
+        self.recompute_next_event();
     }
 
     fn push_hyper_byte(&mut self, byte: u8) {
@@ -277,18 +352,47 @@ impl Audio {
                 self.hyper_right = scaled;
             }
         }
+        self.mix_dirty = true;
     }
 
-    /// Advance the audio engine by `cycles` master CPU cycles, reading wavetable
-    /// samples from `ram` and fetching Sound DMA bytes via `read_dma`.
-    pub fn tick<F>(&mut self, mut cycles: u32, ram: &[u8], ram_mask: usize, mut read_dma: F)
+    /// Flush `pending` deferred quiet cycles followed immediately by `cycles`,
+    /// recomputing `next_event_cycles` only once.
+    pub fn tick_deferred<F>(
+        &mut self,
+        pending: u32,
+        cycles: u32,
+        ram: &[u8],
+        ram_mask: usize,
+        mut read_dma: F,
+    ) where
+        F: FnMut(u32) -> u8,
+    {
+        if self.is_completely_silent() {
+            self.tick(pending + cycles, ram, ram_mask, read_dma);
+            return;
+        }
+        if pending > 0 {
+            self.tick_active(pending, ram, ram_mask, &mut read_dma);
+        }
+        if cycles > 0 {
+            self.tick_active(cycles, ram, ram_mask, &mut read_dma);
+        }
+        self.recompute_next_event();
+    }
+
+    #[inline]
+    fn tick_active<F>(&mut self, mut cycles: u32, ram: &[u8], ram_mask: usize, read_dma: &mut F)
     where
         F: FnMut(u32) -> u8,
     {
         while cycles > 0 {
             let chunk = cycles.min(CYCLES_PER_SAMPLE - self.sample_accum);
-            self.step_channels(chunk, &mut read_dma);
-            let (l, r) = self.current_mix(ram, ram_mask);
+            self.step_channels(chunk, read_dma);
+            if self.mix_dirty {
+                self.cached_mix = self.compute_mix(ram, ram_mask);
+                self.mix_dirty = false;
+            }
+            let (l, r) = self.cached_mix;
             self.mix_l += l * (chunk as i32);
             self.mix_r += r * (chunk as i32);
             self.mix_count += chunk;
@@ -296,11 +400,17 @@ impl Audio {
             cycles -= chunk;
 
             if self.sample_accum >= CYCLES_PER_SAMPLE {
-                let denom = self.mix_count.max(1) as i32;
-                let out_l =
-                    (self.mix_l / denom).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                let out_r =
-                    (self.mix_r / denom).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let (avg_l, avg_r) = if self.mix_count == CYCLES_PER_SAMPLE {
+                    (
+                        self.mix_l / (CYCLES_PER_SAMPLE as i32),
+                        self.mix_r / (CYCLES_PER_SAMPLE as i32),
+                    )
+                } else {
+                    let denom = self.mix_count.max(1) as i32;
+                    (self.mix_l / denom, self.mix_r / denom)
+                };
+                let out_l = avg_l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let out_r = avg_r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
                 self.samples.push(out_l);
                 self.samples.push(out_r);
                 self.sample_accum = 0;
@@ -309,6 +419,61 @@ impl Audio {
                 self.mix_count = 0;
             }
         }
+    }
+
+    /// Advance the audio engine by `cycles` master CPU cycles, reading wavetable
+    /// samples from `ram` and fetching Sound DMA bytes via `read_dma`.
+    pub fn tick<F>(&mut self, cycles: u32, ram: &[u8], ram_mask: usize, mut read_dma: F)
+    where
+        F: FnMut(u32) -> u8,
+    {
+        if cycles == 0 {
+            return;
+        }
+
+        // Fast path: when all audio channels, SDMA, and HyperVoice are disabled,
+        // output is guaranteed 0 and no channel timers advance.
+        if self.is_completely_silent() {
+            let total = self.sample_accum + cycles;
+            if total < CYCLES_PER_SAMPLE {
+                self.sample_accum = total;
+                self.mix_count += cycles;
+                self.next_event_cycles = CYCLES_PER_SAMPLE - total;
+                return;
+            }
+            // Finish any partially accumulated sample window first.
+            let first = CYCLES_PER_SAMPLE - self.sample_accum;
+            self.mix_count += first;
+            let (avg_l, avg_r) = if self.mix_count == CYCLES_PER_SAMPLE {
+                (self.mix_l / (CYCLES_PER_SAMPLE as i32), self.mix_r / (CYCLES_PER_SAMPLE as i32))
+            } else {
+                let denom = self.mix_count.max(1) as i32;
+                (self.mix_l / denom, self.mix_r / denom)
+            };
+            let out_l = avg_l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let out_r = avg_r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            self.samples.push(out_l);
+            self.samples.push(out_r);
+            self.mix_l = 0;
+            self.mix_r = 0;
+            self.mix_count = 0;
+
+            let rem = cycles - first;
+            let whole = (rem / CYCLES_PER_SAMPLE) as usize;
+            if whole > 0 {
+                self.samples.resize(self.samples.len() + whole * 2, 0);
+            }
+            let tail = rem % CYCLES_PER_SAMPLE;
+            self.sample_accum = tail;
+            self.mix_count = tail;
+            self.cached_mix = (0, 0);
+            self.mix_dirty = false;
+            self.next_event_cycles = CYCLES_PER_SAMPLE - tail;
+            return;
+        }
+
+        self.tick_active(cycles, ram, ram_mask, &mut read_dma);
+        self.recompute_next_event();
     }
 
     fn step_channels<F>(&mut self, cycles: u32, read_dma: &mut F)
@@ -330,6 +495,7 @@ impl Audio {
                     self.push_hyper_byte(byte);
                 } else {
                     self.vol[1] = byte;
+                    self.mix_dirty = true;
                 }
                 if self.sdma_ctrl & 0x04 == 0 {
                     if self.sdma_ctrl & 0x40 != 0 {
@@ -366,15 +532,19 @@ impl Audio {
         }
 
         // Step wavetable oscillators for enabled channels.
+        let ch_mask = self.ctrl & 0x0F;
+        if ch_mask == 0 {
+            return;
+        }
         for ch in 0..4usize {
-            if self.ctrl & (1 << ch) == 0 {
+            if ch_mask & (1 << ch) == 0 {
                 continue;
             }
             if ch == 1 && (self.ctrl & 0x20 != 0) {
                 continue; // Channel 2 in direct PCM voice mode does not clock wavetable
             }
-            let period = (2048u32 - u32::from(self.freq[ch] & 0x07FF)).max(1);
             if cycles >= self.ch_timer[ch] {
+                let period = (2048u32 - u32::from(self.freq[ch] & 0x07FF)).max(1);
                 let elapsed = cycles - self.ch_timer[ch];
                 let steps = 1 + elapsed / period;
                 self.ch_timer[ch] = period - (elapsed % period);
@@ -386,19 +556,28 @@ impl Audio {
                         self.lfsr = ((self.lfsr << 1) | fb) & 0x7FFF;
                     }
                 }
+                if (self.output_ctrl & 0x09 != 0) && self.vol[ch] != 0 {
+                    self.mix_dirty = true;
+                }
             } else {
                 self.ch_timer[ch] -= cycles;
             }
         }
     }
 
-    fn current_mix(&self, ram: &[u8], ram_mask: usize) -> (i32, i32) {
+    fn compute_mix(&self, ram: &[u8], ram_mask: usize) -> (i32, i32) {
+        // Respect headphones / speaker master output enable (`0x91`).
+        if self.output_ctrl & 0x09 == 0 {
+            return (0, 0);
+        }
+
         let wave_base = usize::from(self.wave_base) << 6;
         let mut left = 0i32;
         let mut right = 0i32;
+        let ch_mask = self.ctrl & 0x0F;
 
         for ch in 0..4usize {
-            if self.ctrl & (1 << ch) == 0 {
+            if ch_mask & (1 << ch) == 0 {
                 continue;
             }
             if ch == 1 && (self.ctrl & 0x20 != 0) {
@@ -411,6 +590,10 @@ impl Audio {
                 continue;
             }
 
+            let vol = self.vol[ch];
+            if vol == 0 {
+                continue;
+            }
             let raw_nibble = if ch == 3 && (self.ctrl & 0x80 != 0) {
                 if self.lfsr & 1 != 0 { 15 } else { 0 }
             } else {
@@ -420,8 +603,8 @@ impl Audio {
             };
             // Center 4-bit unsigned sample around 0 (-8..+7) and scale by 4-bit volume.
             let centered = i32::from(raw_nibble) - 8;
-            let vol_l = i32::from(self.vol[ch] >> 4);
-            let vol_r = i32::from(self.vol[ch] & 0x0F);
+            let vol_l = i32::from(vol >> 4);
+            let vol_r = i32::from(vol & 0x0F);
             left += centered * vol_l * 24;
             right += centered * vol_r * 24;
         }
@@ -429,11 +612,6 @@ impl Audio {
         if self.hyper_ctrl & 0x80 != 0 {
             left += i32::from(self.hyper_left) / 2;
             right += i32::from(self.hyper_right) / 2;
-        }
-
-        // Respect headphones / speaker master output enable (`0x91`).
-        if self.output_ctrl & 0x09 == 0 {
-            return (0, 0);
         }
 
         (left, right)
@@ -489,5 +667,77 @@ mod tests {
         assert_eq!(fetched, vec![0x01000, 0x01001, 0x01002, 0x01003]);
         assert_eq!(audio.vol[1], 0xC0);
         assert_eq!(audio.sdma_ctrl & 0x80, 0);
+    }
+
+    #[test]
+    fn lazy_event_batched_audio_matches_eager_stepping_across_200_random_cases() {
+        // Deterministic LCG PRNG for reproducible hardware-invariant testing.
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+
+        let mut ram = vec![0u8; 65_536];
+        for b in &mut ram[0..256] {
+            *b = next() as u8;
+        }
+
+        for case in 0..200 {
+            let mut eager = Audio::new();
+            let mut lazy = Audio::new();
+
+            // Randomize channels, frequencies, volumes, sweep, noise, voice, SDMA, HyperVoice.
+            for port in [
+                0x80u8, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C,
+                0x8D, 0x8E, 0x90, 0x91, 0x94, 0x6A, 0x6B,
+            ] {
+                let v = next() as u8;
+                eager.write_port(port, v, true);
+                lazy.write_port(port, v, true);
+            }
+            eager.write_port(0x8F, 0x00, true);
+            lazy.write_port(0x8F, 0x00, true);
+
+            // Explicitly exercise muted-volume / period=1 / LFSR-noise / muted-output edge cases.
+            if case % 5 == 0 {
+                eager.write_port(0x86, 0xFF, true);
+                eager.write_port(0x87, 0x07, true);
+                eager.write_port(0x8B, 0x00, true);
+                eager.write_port(0x8E, 0x17, true);
+                eager.write_port(0x90, 0x8F, true);
+                lazy.write_port(0x86, 0xFF, true);
+                lazy.write_port(0x87, 0x07, true);
+                lazy.write_port(0x8B, 0x00, true);
+                lazy.write_port(0x8E, 0x17, true);
+                lazy.write_port(0x90, 0x8F, true);
+            }
+            if case % 7 == 0 {
+                eager.write_port(0x91, 0x00, true);
+                lazy.write_port(0x91, 0x00, true);
+            }
+
+            let mut pending = 0u32;
+            for _ in 0..400 {
+                let step = (next() % 9) + 1;
+                eager.tick(step, &ram, 0xFFFF, |a| ram[(a & 0xFF) as usize]);
+
+                let bound = lazy.cycles_to_next_event();
+                if pending + step >= bound {
+                    lazy.tick_deferred(pending, step, &ram, 0xFFFF, |a| ram[(a & 0xFF) as usize]);
+                    pending = 0;
+                } else {
+                    pending += step;
+                }
+            }
+            if pending > 0 {
+                lazy.tick(pending, &ram, 0xFFFF, |a| ram[(a & 0xFF) as usize]);
+            }
+            assert_eq!(eager.samples, lazy.samples, "samples diverged in case {case}");
+            assert_eq!(eager.ch_pos, lazy.ch_pos, "ch_pos diverged in case {case}");
+            assert_eq!(eager.ch_timer, lazy.ch_timer, "ch_timer diverged in case {case}");
+            assert_eq!(eager.lfsr, lazy.lfsr, "lfsr diverged in case {case}");
+            assert_eq!(eager.freq, lazy.freq, "freq diverged in case {case}");
+        }
     }
 }

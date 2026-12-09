@@ -125,6 +125,27 @@ pub trait Bus {
     }
 }
 
+/// Precomputed `SF | ZF | PF` flags for every 8-bit result `0..=255`.
+const SZP8_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut f = 0u16;
+        if i == 0 {
+            f |= flag::ZF;
+        }
+        if i & 0x80 != 0 {
+            f |= flag::SF;
+        }
+        if (i as u8).count_ones() & 1 == 0 {
+            f |= flag::PF;
+        }
+        table[i] = f;
+        i += 1;
+    }
+    table
+};
+
 /// Active `REP` prefix mode for string instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepMode {
@@ -271,18 +292,18 @@ impl V30mz {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn fetch_u8<B: Bus>(&mut self, bus: &mut B) -> u8 {
         let v = self.mem_read_u8(bus, seg::CS, self.ip);
         self.ip = self.ip.wrapping_add(1);
         v
     }
 
-    #[inline]
+    #[inline(always)]
     fn fetch_u16<B: Bus>(&mut self, bus: &mut B) -> u16 {
-        let lo = self.fetch_u8(bus);
-        let hi = self.fetch_u8(bus);
-        u16::from_le_bytes([lo, hi])
+        let v = self.mem_read_u16(bus, seg::CS, self.ip);
+        self.ip = self.ip.wrapping_add(2);
+        v
     }
 
     #[inline]
@@ -1347,79 +1368,117 @@ impl V30mz {
     // ALU & flag helpers
     // ------------------------------------------------------------------------
 
-    #[inline]
+    #[inline(always)]
     fn set_szp8(&mut self, v: u8) {
-        self.put_flag(flag::ZF, v == 0);
-        self.put_flag(flag::SF, v & 0x80 != 0);
-        self.put_flag(flag::PF, v.count_ones() & 1 == 0);
+        self.flags = (self.flags & !(flag::SF | flag::ZF | flag::PF)) | SZP8_TABLE[usize::from(v)];
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_szp16(&mut self, v: u16) {
-        self.put_flag(flag::ZF, v == 0);
-        self.put_flag(flag::SF, v & 0x8000 != 0);
-        self.put_flag(flag::PF, (v as u8).count_ones() & 1 == 0);
+        let zf = if v == 0 { flag::ZF } else { 0 };
+        let sf = if v & 0x8000 != 0 { flag::SF } else { 0 };
+        let pf = SZP8_TABLE[usize::from(v as u8)] & flag::PF;
+        self.flags = (self.flags & !(flag::SF | flag::ZF | flag::PF)) | zf | sf | pf;
     }
 
-    #[inline]
+    #[inline(always)]
     fn logic_flags8(&mut self, v: u8) {
-        self.set_szp8(v);
-        self.put_flag(flag::CF, false);
-        self.put_flag(flag::OF, false);
-        self.put_flag(flag::AF, false);
+        self.flags = (self.flags
+            & !(flag::SF | flag::ZF | flag::PF | flag::CF | flag::OF | flag::AF))
+            | SZP8_TABLE[usize::from(v)];
+    }
+
+    #[inline(always)]
+    fn logic_flags16(&mut self, v: u16) {
+        let zf = if v == 0 { flag::ZF } else { 0 };
+        let sf = if v & 0x8000 != 0 { flag::SF } else { 0 };
+        let pf = SZP8_TABLE[usize::from(v as u8)] & flag::PF;
+        self.flags = (self.flags
+            & !(flag::SF | flag::ZF | flag::PF | flag::CF | flag::OF | flag::AF))
+            | zf
+            | sf
+            | pf;
     }
 
     #[inline]
-    fn logic_flags16(&mut self, v: u16) {
-        self.set_szp16(v);
-        self.put_flag(flag::CF, false);
-        self.put_flag(flag::OF, false);
-        self.put_flag(flag::AF, false);
-    }
-
     fn add8(&mut self, a: u8, b: u8, carry: u8) -> u8 {
         let sum = u16::from(a) + u16::from(b) + u16::from(carry);
         let res = sum as u8;
-        self.set_szp8(res);
-        self.put_flag(flag::CF, sum > 0xFF);
-        self.put_flag(flag::AF, ((a & 0x0F) + (b & 0x0F) + carry) > 0x0F);
-        self.put_flag(flag::OF, (!(a ^ b) & (a ^ res) & 0x80) != 0);
+        let cf = if sum > 0xFF { flag::CF } else { 0 };
+        let af = if ((a & 0x0F) + (b & 0x0F) + carry) > 0x0F { flag::AF } else { 0 };
+        let of = if (!(a ^ b) & (a ^ res) & 0x80) != 0 { flag::OF } else { 0 };
+        self.flags = (self.flags
+            & !(flag::SF | flag::ZF | flag::PF | flag::CF | flag::OF | flag::AF))
+            | SZP8_TABLE[usize::from(res)]
+            | cf
+            | af
+            | of;
         res
     }
 
+    #[inline]
     fn add16(&mut self, a: u16, b: u16, carry: u16) -> u16 {
         let sum = u32::from(a) + u32::from(b) + u32::from(carry);
         let res = sum as u16;
-        self.set_szp16(res);
-        self.put_flag(flag::CF, sum > 0xFFFF);
-        self.put_flag(flag::AF, ((a & 0x0F) + (b & 0x0F) + carry) > 0x0F);
-        self.put_flag(flag::OF, (!(a ^ b) & (a ^ res) & 0x8000) != 0);
+        let zf = if res == 0 { flag::ZF } else { 0 };
+        let sf = if res & 0x8000 != 0 { flag::SF } else { 0 };
+        let pf = SZP8_TABLE[usize::from(res as u8)] & flag::PF;
+        let cf = if sum > 0xFFFF { flag::CF } else { 0 };
+        let af = if ((a & 0x0F) + (b & 0x0F) + carry) > 0x0F { flag::AF } else { 0 };
+        let of = if (!(a ^ b) & (a ^ res) & 0x8000) != 0 { flag::OF } else { 0 };
+        self.flags = (self.flags
+            & !(flag::SF | flag::ZF | flag::PF | flag::CF | flag::OF | flag::AF))
+            | zf
+            | sf
+            | pf
+            | cf
+            | af
+            | of;
         res
     }
 
+    #[inline]
     fn sub8(&mut self, a: u8, b: u8, borrow: u8) -> u8 {
         let diff = i16::from(a) - i16::from(b) - i16::from(borrow);
         let res = diff as u8;
-        self.set_szp8(res);
-        self.put_flag(flag::CF, diff < 0);
-        self.put_flag(
-            flag::AF,
-            (i16::from(a & 0x0F) - i16::from(b & 0x0F) - i16::from(borrow)) < 0,
-        );
-        self.put_flag(flag::OF, ((a ^ b) & (a ^ res) & 0x80) != 0);
+        let cf = if diff < 0 { flag::CF } else { 0 };
+        let af = if (i16::from(a & 0x0F) - i16::from(b & 0x0F) - i16::from(borrow)) < 0 {
+            flag::AF
+        } else {
+            0
+        };
+        let of = if ((a ^ b) & (a ^ res) & 0x80) != 0 { flag::OF } else { 0 };
+        self.flags = (self.flags
+            & !(flag::SF | flag::ZF | flag::PF | flag::CF | flag::OF | flag::AF))
+            | SZP8_TABLE[usize::from(res)]
+            | cf
+            | af
+            | of;
         res
     }
 
+    #[inline]
     fn sub16(&mut self, a: u16, b: u16, borrow: u16) -> u16 {
         let diff = i32::from(a) - i32::from(b) - i32::from(borrow);
         let res = diff as u16;
-        self.set_szp16(res);
-        self.put_flag(flag::CF, diff < 0);
-        self.put_flag(
-            flag::AF,
-            (i32::from(a & 0x0F) - i32::from(b & 0x0F) - i32::from(borrow)) < 0,
-        );
-        self.put_flag(flag::OF, ((a ^ b) & (a ^ res) & 0x8000) != 0);
+        let zf = if res == 0 { flag::ZF } else { 0 };
+        let sf = if res & 0x8000 != 0 { flag::SF } else { 0 };
+        let pf = SZP8_TABLE[usize::from(res as u8)] & flag::PF;
+        let cf = if diff < 0 { flag::CF } else { 0 };
+        let af = if (i32::from(a & 0x0F) - i32::from(b & 0x0F) - i32::from(borrow)) < 0 {
+            flag::AF
+        } else {
+            0
+        };
+        let of = if ((a ^ b) & (a ^ res) & 0x8000) != 0 { flag::OF } else { 0 };
+        self.flags = (self.flags
+            & !(flag::SF | flag::ZF | flag::PF | flag::CF | flag::OF | flag::AF))
+            | zf
+            | sf
+            | pf
+            | cf
+            | af
+            | of;
         res
     }
 
@@ -1501,6 +1560,7 @@ impl V30mz {
         res
     }
 
+    #[inline(always)]
     fn eval_cc(&self, cc: u8) -> bool {
         let inv = cc & 1 != 0;
         let cond = match cc >> 1 {

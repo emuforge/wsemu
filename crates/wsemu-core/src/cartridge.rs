@@ -100,13 +100,23 @@ impl Header {
 /// Loaded WonderSwan cartridge with Bandai 2001/2003 banking, SRAM, EEPROM, and RTC.
 #[derive(Clone, Debug)]
 pub struct Cartridge {
-    /// Raw ROM bytes (padded/aligned to a multiple of 64 KiB at the top of bank space).
+    /// Raw ROM bytes (aligned to 64 KiB banks, plus a trailing 64 KiB `0xFF`
+    /// sentinel bank when `bank_base_offset > 0` so every segment lookup is branchless).
     rom: Vec<u8>,
+    /// Number of real 64 KiB ROM banks (excluding any trailing `0xFF` sentinel bank).
+    num_rom_banks: usize,
     /// Power-of-two bank count mask (`>= 1`) for ROM bank wrapping.
     bank_mask: usize,
     /// Offset in 64 KiB banks from the bottom of the power-of-two space to the start of `rom`
     /// (ensures non-power-of-two ROMs such as 3 MiB / 6 MiB align their final bank to the top).
     bank_base_offset: usize,
+    /// Byte offset of the 64 KiB `0xFF` sentinel bank in `rom` (when `bank_base_offset > 0`).
+    unmapped_bank_base: usize,
+    /// Precomputed byte offset into `rom` for each 64 KiB physical segment `0..16`
+    /// (entries `2..=15` are active ROM segments; updated whenever banking registers change).
+    rom_seg_base: [usize; 16],
+    /// Precomputed SRAM byte base for segment 1 (`(bank_sram << 16) % sram.len()`).
+    sram_base: usize,
     /// Parsed cartridge metadata footer.
     pub header: Header,
     /// Linear ROM bank register (`0xC0` / `0xD0`, selects upper bits of segments `4..=15`).
@@ -145,6 +155,10 @@ impl Cartridge {
         let pow2_banks = num_banks.next_power_of_two();
         let bank_mask = pow2_banks - 1;
         let bank_base_offset = pow2_banks - num_banks;
+        let unmapped_bank_base = aligned_len;
+        if bank_base_offset > 0 {
+            rom.resize(aligned_len + 65_536, 0xFF);
+        }
 
         let (sram, eeprom) = match header.save_kind {
             SaveKind::None => (Vec::new(), None),
@@ -152,10 +166,14 @@ impl Cartridge {
             SaveKind::Eeprom(kind) => (Vec::new(), Some(Eeprom::new(kind, false))),
         };
 
-        Ok(Self {
+        let mut cart = Self {
             rom,
+            num_rom_banks: num_banks,
             bank_mask,
             bank_base_offset,
+            unmapped_bank_base,
+            rom_seg_base: [0; 16],
+            sram_base: 0,
             header,
             bank_linear: 0xFFFF,
             bank_sram: 0xFFFF,
@@ -166,7 +184,9 @@ impl Cartridge {
             rtc: Rtc::new(header.has_rtc),
             gpio_ctrl: 0,
             gpio_data: 0,
-        })
+        };
+        cart.rebuild_seg_table();
+        Ok(cart)
     }
 
     /// Reset mapper banking registers to Bandai 2001/2003 power-on defaults (`0xFFFF`).
@@ -177,47 +197,85 @@ impl Cartridge {
         self.bank_rom1 = 0xFFFF;
         self.gpio_ctrl = 0;
         self.gpio_data = 0;
+        self.rebuild_seg_table();
+    }
+
+    #[inline]
+    fn rom_bank_byte_base(&self, bank: usize) -> usize {
+        let wrapped = bank & self.bank_mask;
+        if wrapped < self.bank_base_offset {
+            self.unmapped_bank_base
+        } else {
+            (wrapped - self.bank_base_offset) << 16
+        }
+    }
+
+    /// Recompute the 16-entry segment base table and SRAM bank base from current bank registers.
+    pub fn rebuild_seg_table(&mut self) {
+        self.rom_seg_base[2] = self.rom_bank_byte_base(usize::from(self.bank_rom0));
+        self.rom_seg_base[3] = self.rom_bank_byte_base(usize::from(self.bank_rom1));
+        let lin_hi = usize::from(self.bank_linear) << 4;
+        for seg in 4..16usize {
+            self.rom_seg_base[seg] = self.rom_bank_byte_base(lin_hi | seg);
+        }
+        self.sram_base = if self.sram.is_empty() {
+            0
+        } else {
+            (usize::from(self.bank_sram) << 16) % self.sram.len()
+        };
     }
 
     /// Total ROM bank count (64 KiB banks).
     #[inline]
     pub fn num_banks(&self) -> usize {
-        self.rom.len() / 65_536
+        self.num_rom_banks
     }
 
     /// Read a byte from a 64 KiB ROM bank `bank` at 16-bit offset `off`.
     #[inline]
     pub fn read_rom_bank(&self, bank: usize, off: u16) -> u8 {
-        let wrapped = bank & self.bank_mask;
-        if wrapped < self.bank_base_offset {
-            return 0xFF;
+        self.rom[self.rom_bank_byte_base(bank) + usize::from(off)]
+    }
+
+    /// Fast branchless byte read from ROM segments `2..=15` (`addr >= 0x2_0000`).
+    #[inline(always)]
+    pub fn read_rom_u8(&self, addr: u32) -> u8 {
+        let seg = ((addr >> 16) & 0x0F) as usize;
+        let off = (addr & 0xFFFF) as usize;
+        self.rom[self.rom_seg_base[seg] + off]
+    }
+
+    /// Fast little-endian 16-bit word read from ROM segments `2..=15` when `(addr & 0xFFFF) != 0xFFFF`.
+    #[inline(always)]
+    pub fn read_rom_u16_in_seg(&self, addr: u32) -> u16 {
+        let seg = ((addr >> 16) & 0x0F) as usize;
+        let off = (addr & 0xFFFF) as usize;
+        let idx = self.rom_seg_base[seg] + off;
+        u16::from_le_bytes([self.rom[idx], self.rom[idx + 1]])
+    }
+
+    /// Read a byte from cartridge SRAM (segment 1, 16-bit offset `off`).
+    #[inline]
+    pub fn read_sram(&self, off: usize) -> u8 {
+        if self.sram.is_empty() {
+            0xFF
+        } else {
+            let sram_addr = (self.sram_base + off) & (self.sram.len() - 1);
+            self.sram[sram_addr]
         }
-        let idx = (wrapped - self.bank_base_offset) * 65_536 + usize::from(off);
-        self.rom[idx]
     }
 
     /// Read from cartridge memory segment `1..=15`.
-    #[inline]
+    #[inline(always)]
     pub fn read_mem(&self, addr: u32) -> u8 {
         let seg = ((addr >> 16) & 0x0F) as usize;
-        let off = (addr & 0xFFFF) as u16;
-        match seg {
-            1 => {
-                if self.sram.is_empty() {
-                    0xFF
-                } else {
-                    let sram_addr =
-                        (usize::from(self.bank_sram) * 65_536 + usize::from(off)) % self.sram.len();
-                    self.sram[sram_addr]
-                }
-            }
-            2 => self.read_rom_bank(usize::from(self.bank_rom0), off),
-            3 => self.read_rom_bank(usize::from(self.bank_rom1), off),
-            4..=15 => {
-                let bank = (usize::from(self.bank_linear) << 4) | seg;
-                self.read_rom_bank(bank, off)
-            }
-            _ => 0xFF,
+        let off = (addr & 0xFFFF) as usize;
+        if seg >= 2 {
+            self.rom[self.rom_seg_base[seg] + off]
+        } else if seg == 1 {
+            self.read_sram(off)
+        } else {
+            0xFF
         }
     }
 
@@ -227,7 +285,7 @@ impl Cartridge {
         let seg = ((addr >> 16) & 0x0F) as usize;
         if seg == 1 && !self.sram.is_empty() {
             let off = (addr & 0xFFFF) as usize;
-            let sram_addr = (usize::from(self.bank_sram) * 65_536 + off) % self.sram.len();
+            let sram_addr = (self.sram_base + off) & (self.sram.len() - 1);
             self.sram[sram_addr] = val;
         }
     }
@@ -261,10 +319,24 @@ impl Cartridge {
     /// Write a cartridge I/O port (`0xC0..=0xFF`).
     pub fn write_port(&mut self, port: u8, val: u8) {
         match port {
-            0xC0 => self.bank_linear = u16::from(val) | 0xFF00,
-            0xC1 => self.bank_sram = u16::from(val),
-            0xC2 => self.bank_rom0 = u16::from(val),
-            0xC3 => self.bank_rom1 = u16::from(val),
+            0xC0 => {
+                self.bank_linear = u16::from(val) | 0xFF00;
+                self.rebuild_seg_table();
+            }
+            0xC1 => {
+                self.bank_sram = u16::from(val);
+                if !self.sram.is_empty() {
+                    self.sram_base = (usize::from(self.bank_sram) << 16) & (self.sram.len() - 1);
+                }
+            }
+            0xC2 => {
+                self.bank_rom0 = u16::from(val);
+                self.rom_seg_base[2] = self.rom_bank_byte_base(usize::from(self.bank_rom0));
+            }
+            0xC3 => {
+                self.bank_rom1 = u16::from(val);
+                self.rom_seg_base[3] = self.rom_bank_byte_base(usize::from(self.bank_rom1));
+            }
             0xC4 => {
                 if let Some(ee) = &mut self.eeprom {
                     ee.reg_data = (ee.reg_data & 0xFF00) | u16::from(val);
@@ -295,12 +367,30 @@ impl Cartridge {
             0xCC => self.gpio_ctrl = val,
             0xCD => self.gpio_data = val,
             // Bandai 2003 16-bit extended bank registers
-            0xD0 => self.bank_linear = (self.bank_linear & 0xFF00) | u16::from(val),
-            0xD1 => self.bank_linear = (self.bank_linear & 0x00FF) | (u16::from(val) << 8),
-            0xD2 => self.bank_rom0 = (self.bank_rom0 & 0xFF00) | u16::from(val),
-            0xD3 => self.bank_rom0 = (self.bank_rom0 & 0x00FF) | (u16::from(val) << 8),
-            0xD4 => self.bank_rom1 = (self.bank_rom1 & 0xFF00) | u16::from(val),
-            0xD5 => self.bank_rom1 = (self.bank_rom1 & 0x00FF) | (u16::from(val) << 8),
+            0xD0 => {
+                self.bank_linear = (self.bank_linear & 0xFF00) | u16::from(val);
+                self.rebuild_seg_table();
+            }
+            0xD1 => {
+                self.bank_linear = (self.bank_linear & 0x00FF) | (u16::from(val) << 8);
+                self.rebuild_seg_table();
+            }
+            0xD2 => {
+                self.bank_rom0 = (self.bank_rom0 & 0xFF00) | u16::from(val);
+                self.rom_seg_base[2] = self.rom_bank_byte_base(usize::from(self.bank_rom0));
+            }
+            0xD3 => {
+                self.bank_rom0 = (self.bank_rom0 & 0x00FF) | (u16::from(val) << 8);
+                self.rom_seg_base[2] = self.rom_bank_byte_base(usize::from(self.bank_rom0));
+            }
+            0xD4 => {
+                self.bank_rom1 = (self.bank_rom1 & 0xFF00) | u16::from(val);
+                self.rom_seg_base[3] = self.rom_bank_byte_base(usize::from(self.bank_rom1));
+            }
+            0xD5 => {
+                self.bank_rom1 = (self.bank_rom1 & 0x00FF) | (u16::from(val) << 8);
+                self.rom_seg_base[3] = self.rom_bank_byte_base(usize::from(self.bank_rom1));
+            }
             _ => {}
         }
     }
@@ -379,5 +469,32 @@ mod tests {
         assert_eq!(cart.read_mem(0x1_0010), 0xAA);
         cart.write_port(0xC1, 1);
         assert_eq!(cart.read_mem(0x1_0010), 0xBB);
+    }
+
+    #[test]
+    fn seg_table_matches_direct_bank_read_across_all_segments_and_non_pow2() {
+        let rom = synthetic_rom(3, true, 0x02, false);
+        let mut cart = Cartridge::load(&rom).unwrap();
+        for &(lin, r0, r1) in &[(0xFFu8, 0u8, 1u8), (0x00, 2, 3), (0xFE, 0, 2)] {
+            cart.write_port(0xC0, lin);
+            cart.write_port(0xC2, r0);
+            cart.write_port(0xC3, r1);
+            for seg in 2..16u32 {
+                let expected_bank = match seg {
+                    2 => usize::from(cart.bank_rom0),
+                    3 => usize::from(cart.bank_rom1),
+                    _ => (usize::from(cart.bank_linear) << 4) | (seg as usize),
+                };
+                for off in [0x0000u16, 0x0001, 0x1234, 0xFFF0, 0xFFFE] {
+                    let addr = (seg << 16) | u32::from(off);
+                    assert_eq!(cart.read_rom_u8(addr), cart.read_rom_bank(expected_bank, off));
+                    let want_word = u16::from_le_bytes([
+                        cart.read_rom_bank(expected_bank, off),
+                        cart.read_rom_bank(expected_bank, off + 1),
+                    ]);
+                    assert_eq!(cart.read_rom_u16_in_seg(addr), want_word);
+                }
+            }
+        }
     }
 }

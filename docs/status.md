@@ -36,7 +36,7 @@ and what is still missing here:
 | Commandment | Missing |
 |---|---|
 | 5 | Rewind from forge (waiting on forge's shared stepped-core rewind). |
-| 8 | Automatic speed standard and optimization benchmark pass (`docs/performance.md`). |
+| 8 | Automated CI speed-regression baseline (first optimization pass and measurements are in [Performance](performance.md)). |
 | 9 | Full compatibility sweep published to `wsemu-compatibility`, hardware test-ROM runs (`SingleStepTests/80186`, `WSCpuTest`, `WSHWTest`), and automated app testing (`test-app`). |
 
 ## Known gaps and guesses

@@ -10,7 +10,7 @@
 use crate::audio::{Audio, MASTER_CLOCK, SAMPLE_RATE};
 use crate::boot;
 use crate::cartridge::{Cartridge, Header, Orientation};
-use crate::cpu::{Bus, V30mz};
+use crate::cpu::{Bus, V30mz, flag, seg};
 use crate::display::{CYCLES_PER_LINE, Display, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::eeprom::{Eeprom, EepromKind};
 use crate::input::Input;
@@ -118,6 +118,10 @@ pub struct Hardware {
 
     /// Cycles elapsed within the current horizontal scanline (`0..256`).
     pub line_cycles: u32,
+    /// Deferred audio cycles accumulated below `audio.cycles_to_next_event()`.
+    pub audio_pending: u32,
+    /// Deferred RTC cycles flushed once per scanline/frame.
+    pub rtc_pending: u32,
     /// Total frames completed since reset.
     pub frame_count: u64,
 }
@@ -129,11 +133,19 @@ impl Hardware {
         self.is_color_hw && self.display.is_color_mode()
     }
 
+    /// True if an unmasked hardware interrupt is pending and CPU `IF` is enabled.
+    #[inline(always)]
+    pub const fn has_pending_irq(&self, cpu_flags: u16) -> bool {
+        (cpu_flags & crate::cpu::flag::IF) != 0 && (self.int_enable & self.int_status) != 0
+    }
+
     /// Read from the 20-bit physical address space without side effects on ROM/RAM.
-    #[inline]
+    #[inline(always)]
     pub fn read_mem(&self, addr: u32) -> u8 {
         let addr = addr & 0xF_FFFF;
-        if addr < 0x1_0000 {
+        if addr >= 0x2_0000 {
+            self.cart.read_rom_u8(addr)
+        } else if addr < 0x1_0000 {
             let off = addr as usize;
             if self.ram_is_64k() || off < 0x4000 {
                 self.ram[off]
@@ -142,18 +154,30 @@ impl Hardware {
                 0x90
             }
         } else {
-            self.cart.read_mem(addr)
+            self.cart.read_sram(addr as usize & 0xFFFF)
         }
     }
 
     /// Write to the 20-bit physical address space.
-    #[inline]
+    #[inline(always)]
     pub fn write_mem(&mut self, addr: u32, val: u8) {
         let addr = addr & 0xF_FFFF;
         if addr < 0x1_0000 {
             let off = addr as usize;
-            if self.ram_is_64k() || off < 0x4000 {
+            let is_64k = self.ram_is_64k();
+            if is_64k || off < 0x4000 {
+                let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
+                let touches_wave = self.audio.touches_wavetable(off, ram_mask);
+                if self.audio_pending > 0 && (touches_wave || self.audio.sdma_reads_ram()) {
+                    self.flush_audio();
+                }
                 self.ram[off] = val;
+                if off >= 0xFE00 {
+                    self.display.mark_color_palette_dirty();
+                }
+                if touches_wave {
+                    self.audio.invalidate_cache();
+                }
             }
         } else {
             self.cart.write_mem(addr, val);
@@ -191,12 +215,16 @@ impl Hardware {
         self.dma_stall_cycles += 5 + words;
     }
 
-    /// Advance scanline, timers, audio, and RTC by `cycles` master cycles.
-    /// Returns `true` when the frame wraps back to scanline 0.
-    pub fn tick(&mut self, cycles: u32) -> bool {
-        let ram_mask = if self.ram_is_64k() { 0xFFFF } else { 0x3FFF };
-        // Step audio (using a borrow-safe ROM/RAM read closure for Sound DMA).
+    /// Flush any deferred audio cycles to the APU immediately.
+    #[inline]
+    pub fn flush_audio(&mut self) {
+        let cycles = self.audio_pending;
+        if cycles == 0 {
+            return;
+        }
+        self.audio_pending = 0;
         let is_64k = self.ram_is_64k();
+        let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
         let ram_ref = &self.ram;
         let cart_ref = &self.cart;
         self.audio.tick(cycles, ram_ref, ram_mask, |addr| {
@@ -208,8 +236,50 @@ impl Hardware {
                 cart_ref.read_mem(a)
             }
         });
+    }
 
-        self.cart.rtc.tick(cycles);
+    /// Flush any deferred RTC cycles immediately.
+    #[inline]
+    pub fn flush_rtc(&mut self) {
+        let cycles = self.rtc_pending;
+        if cycles > 0 {
+            self.rtc_pending = 0;
+            self.cart.rtc.tick(cycles);
+        }
+    }
+
+    /// Advance scanline, timers, audio, and RTC by `cycles` master cycles.
+    /// Returns `true` when the frame wraps back to scanline 0.
+    #[inline]
+    pub fn tick(&mut self, cycles: u32) -> bool {
+        // Defer audio stepping while no audio event can fire; flush strictly before
+        // any crossing step so every audio sample matches eager per-step ticking bit-for-bit.
+        let bound = self.audio.cycles_to_next_event();
+        if self.audio_pending + cycles >= bound {
+            let pending = self.audio_pending;
+            self.audio_pending = 0;
+            let is_64k = self.ram_is_64k();
+            let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
+            let ram_ref = &self.ram;
+            let cart_ref = &self.cart;
+            self.audio.tick_deferred(pending, cycles, ram_ref, ram_mask, |addr| {
+                let a = addr & 0xF_FFFF;
+                if a >= 0x2_0000 {
+                    cart_ref.read_rom_u8(a)
+                } else if a < 0x1_0000 {
+                    let off = a as usize;
+                    if is_64k || off < 0x4000 { ram_ref[off] } else { 0x90 }
+                } else {
+                    cart_ref.read_sram(a as usize & 0xFFFF)
+                }
+            });
+        } else {
+            self.audio_pending += cycles;
+        }
+
+        if self.cart.rtc.present {
+            self.rtc_pending += cycles;
+        }
 
         let mut frame_finished = false;
         self.line_cycles += cycles;
@@ -275,14 +345,57 @@ impl Hardware {
 }
 
 impl Bus for Hardware {
-    #[inline]
+    #[inline(always)]
     fn read_u8(&mut self, addr: u32) -> u8 {
         self.read_mem(addr)
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_u8(&mut self, addr: u32, val: u8) {
         self.write_mem(addr, val);
+    }
+
+    #[inline(always)]
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        let addr = addr & 0xF_FFFF;
+        let off = (addr & 0xFFFF) as usize;
+        if addr >= 0x2_0000 && off != 0xFFFF {
+            return self.cart.read_rom_u16_in_seg(addr);
+        }
+        if addr < 0x0_FFFF && (self.ram_is_64k() || off < 0x3FFF) {
+            return u16::from_le_bytes([self.ram[off], self.ram[off + 1]]);
+        }
+        let lo = self.read_mem(addr);
+        let hi = self.read_mem((addr + 1) & 0xF_FFFF);
+        u16::from_le_bytes([lo, hi])
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        let addr = addr & 0xF_FFFF;
+        let off = (addr & 0xFFFF) as usize;
+        let is_64k = self.ram_is_64k();
+        if addr < 0x0_FFFF && (is_64k || off < 0x3FFF) {
+            let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
+            let touches_wave = self.audio.touches_wavetable(off, ram_mask)
+                || self.audio.touches_wavetable(off + 1, ram_mask);
+            if self.audio_pending > 0 && (touches_wave || self.audio.sdma_reads_ram()) {
+                self.flush_audio();
+            }
+            let [lo, hi] = val.to_le_bytes();
+            self.ram[off] = lo;
+            self.ram[off + 1] = hi;
+            if off + 1 >= 0xFE00 {
+                self.display.mark_color_palette_dirty();
+            }
+            if touches_wave {
+                self.audio.invalidate_cache();
+            }
+            return;
+        }
+        let [lo, hi] = val.to_le_bytes();
+        self.write_mem(addr, lo);
+        self.write_mem((addr + 1) & 0xF_FFFF, hi);
     }
 
     fn in_u8(&mut self, port: u16) -> u8 {
@@ -297,7 +410,10 @@ impl Bus for Hardware {
             0x46 => self.gdma_len as u8,
             0x47 => (self.gdma_len >> 8) as u8,
             0x48 => self.gdma_ctrl,
-            0x4A..=0x52 | 0x6A..=0x6B | 0x80..=0x94 => self.audio.read_port(p),
+            0x4A..=0x52 | 0x6A..=0x6B | 0x80..=0x94 => {
+                self.flush_audio();
+                self.audio.read_port(p)
+            }
             0x62 => self.sys_ctrl3,
             0xA0 => self.sys_ctrl1,
             0xA2 => self.tmr_ctrl,
@@ -322,7 +438,12 @@ impl Bus for Hardware {
             0xBC => self.ieep.reg_cmd as u8,
             0xBD => (self.ieep.reg_cmd >> 8) as u8,
             0xBE => self.ieep.read_ctrl(),
-            0xC0..=0xFF => self.cart.read_port(p),
+            0xC0..=0xFF => {
+                if p == 0xCA || p == 0xCB {
+                    self.flush_rtc();
+                }
+                self.cart.read_port(p)
+            }
             _ => 0,
         }
     }
@@ -359,6 +480,7 @@ impl Bus for Hardware {
                 }
             }
             0x4A..=0x52 | 0x69..=0x6B | 0x80..=0x94 => {
+                self.flush_audio();
                 self.audio.write_port(p, val, self.is_color_hw);
             }
             0x62 if self.is_color_hw => self.sys_ctrl3 = val,
@@ -403,7 +525,14 @@ impl Bus for Hardware {
             0xBC => self.ieep.reg_cmd = (self.ieep.reg_cmd & 0xFF00) | u16::from(val),
             0xBD => self.ieep.reg_cmd = (self.ieep.reg_cmd & 0x00FF) | (u16::from(val) << 8),
             0xBE => self.ieep.write_ctrl(val),
-            0xC0..=0xFF => self.cart.write_port(p, val),
+            0xC0..=0xFF => {
+                if p == 0xCA || p == 0xCB {
+                    self.flush_rtc();
+                } else if self.audio.sdma_ctrl & 0x80 != 0 {
+                    self.flush_audio();
+                }
+                self.cart.write_port(p, val);
+            }
             _ => {}
         }
     }
@@ -416,6 +545,64 @@ impl Bus for Hardware {
         // Highest bit index has highest priority on WonderSwan (7 down to 0).
         let bit = 7 - active.leading_zeros() as u8;
         Some((self.int_base & 0xF8) | bit)
+    }
+}
+
+/// Bus wrapper used to verify that one full iteration of a short backward loop
+/// performs no memory/I/O writes and reads no stateful or mid-scanline-changing
+/// I/O ports (such as audio, EEPROM, or RTC).
+struct PollProbeBus<'a> {
+    hw: &'a mut Hardware,
+    dirty: bool,
+}
+
+impl Bus for PollProbeBus<'_> {
+    #[inline(always)]
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        self.hw.read_mem(addr)
+    }
+
+    #[inline(always)]
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        self.hw.read_u16(addr)
+    }
+
+    #[inline]
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        self.dirty = true;
+        self.hw.write_mem(addr, val);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        self.dirty = true;
+        self.hw.write_u16(addr, val);
+    }
+
+    fn in_u8(&mut self, port: u16) -> u8 {
+        let p = (port & 0xFF) as u8;
+        // Pure read-only ports whose values can only change at `end_scanline`
+        // (PPU, system control, timers, IRQ status, keypad, cart banks/GPIO).
+        let safe = matches!(p, 0x00..=0x3F | 0x60 | 0x62 | 0xA0..=0xB7 | 0xC0..=0xC3 | 0xCC..=0xD5);
+        if !safe {
+            self.dirty = true;
+        }
+        self.hw.in_u8(port)
+    }
+
+    fn out_u8(&mut self, port: u16, val: u8) {
+        self.dirty = true;
+        self.hw.out_u8(port, val);
+    }
+
+    #[inline]
+    fn poll_irq(&mut self) -> Option<u8> {
+        self.hw.poll_irq()
+    }
+
+    #[inline]
+    fn poll_nmi(&mut self) -> bool {
+        self.hw.poll_nmi()
     }
 }
 
@@ -490,6 +677,8 @@ impl WonderSwan {
             input: Input::NONE,
             prev_input: Input::NONE,
             line_cycles: 0,
+            audio_pending: 0,
+            rtc_pending: 0,
             frame_count: 0,
         };
 
@@ -529,6 +718,8 @@ impl WonderSwan {
         self.hw.input = Input::NONE;
         self.hw.prev_input = Input::NONE;
         self.hw.line_cycles = 0;
+        self.hw.audio_pending = 0;
+        self.hw.rtc_pending = 0;
         self.hw.frame_count = 0;
     }
 
@@ -545,15 +736,165 @@ impl WonderSwan {
         // Guard against pathological vtotal settings while running until frame wrap.
         let max_cycles = (u32::from(self.hw.display.lcd_vtotal) + 2) * CYCLES_PER_LINE * 2;
         let mut ran = 0u32;
-        while ran < max_cycles {
+        let mut last_back_target: (u16, u16) = (0xFFFF, 0xFFFF);
+        let mut failed_back_target: (u16, u16) = (0xFFFF, 0xFFFF);
+
+        'frame: while ran < max_cycles {
+            // Fast-skip HLT idle cycles while no interrupt can wake the CPU.
+            // Advances directly to the next scanline boundary or audio event while
+            // staying bit-identical to 1-cycle HLT stepping.
+            if self.cpu.halted && !self.cpu.irq_inhibit && !self.hw.has_pending_irq(self.cpu.flags)
+            {
+                let to_line_end = CYCLES_PER_LINE - self.hw.line_cycles;
+                let max_rem = max_cycles - ran;
+                let skip = if self.hw.audio.is_completely_silent() {
+                    to_line_end.min(max_rem)
+                } else {
+                    let gap =
+                        self.hw.audio.cycles_to_next_event().saturating_sub(self.hw.audio_pending);
+                    if gap > 1 { to_line_end.min(gap - 1).min(max_rem) } else { 1 }
+                };
+                ran += skip;
+                if self.hw.tick(skip) {
+                    break 'frame;
+                }
+                continue;
+            }
+
+            let prev_cs = self.cpu.sreg[seg::CS];
+            let prev_ip = self.cpu.ip;
             let cyc = self.cpu.step(&mut self.hw);
             let stall = self.hw.dma_stall_cycles;
             self.hw.dma_stall_cycles = 0;
             let step_total = cyc + stall;
             ran += step_total;
-            if self.hw.tick(step_total) {
+
+            let next_audio = self.hw.audio_pending + step_total;
+            let next_line = self.hw.line_cycles + step_total;
+            if next_audio < self.hw.audio.cycles_to_next_event() && next_line < CYCLES_PER_LINE {
+                self.hw.audio_pending = next_audio;
+                self.hw.line_cycles = next_line;
+                self.hw.rtc_pending += step_total;
+            } else if self.hw.tick(step_total) {
+                break 'frame;
+            }
+
+            // Detect short backward branches (`<= 32` bytes) that repeat a pure,
+            // state-invariant busy-wait polling loop (e.g. waiting for VBlank/HBlank
+            // or a RAM flag updated by an ISR) and skip whole iterations up to
+            // strictly before the next scanline or audio event.
+            let new_ip = self.cpu.ip;
+            if new_ip <= prev_ip && prev_ip - new_ip <= 32 {
+                let new_cs = self.cpu.sreg[seg::CS];
+                if new_cs == prev_cs
+                    && !self.cpu.halted
+                    && !self.cpu.irq_inhibit
+                    && !self.cpu.has_flag(flag::TF)
+                    && !self.hw.has_pending_irq(self.cpu.flags)
+                    && ran < max_cycles
+                {
+                    let target = (new_cs, new_ip);
+                    if target == last_back_target {
+                        if target == failed_back_target {
+                            continue;
+                        }
+                        let (frame_finished, mark_failed) =
+                            self.probe_and_skip_poll_loop(max_cycles, &mut ran);
+                        if frame_finished {
+                            break 'frame;
+                        }
+                        if mark_failed {
+                            failed_back_target = target;
+                        }
+                    } else {
+                        last_back_target = target;
+                        failed_back_target = (0xFFFF, 0xFFFF);
+                    }
+                }
+            }
+        }
+        self.hw.flush_audio();
+        self.hw.flush_rtc();
+    }
+
+    /// Out-of-line busy-wait probe helper kept cold so `run_frame`'s main loop
+    /// stays small in the instruction cache. Returns `(frame_finished, mark_failed)`.
+    #[cold]
+    fn probe_and_skip_poll_loop(&mut self, max_cycles: u32, ran: &mut u32) -> (bool, bool) {
+        let snap = self.cpu.clone();
+        let mut iter_cycles = 0u32;
+        let mut probe_dirty = false;
+        let mut crossed = false;
+        let mut matched = false;
+
+        for _ in 0..12 {
+            let mut probe = PollProbeBus { hw: &mut self.hw, dirty: false };
+            let p_cyc = self.cpu.step(&mut probe);
+            let dirty = probe.dirty;
+            let p_stall = self.hw.dma_stall_cycles;
+            self.hw.dma_stall_cycles = 0;
+            let p_total = p_cyc + p_stall;
+            *ran += p_total;
+            iter_cycles += p_total;
+
+            let p_next_audio = self.hw.audio_pending + p_total;
+            let p_next_line = self.hw.line_cycles + p_total;
+            if p_next_audio < self.hw.audio.cycles_to_next_event() && p_next_line < CYCLES_PER_LINE
+            {
+                self.hw.audio_pending = p_next_audio;
+                self.hw.line_cycles = p_next_line;
+                self.hw.rtc_pending += p_total;
+            } else {
+                if self.hw.tick(p_total) {
+                    return (true, false);
+                }
+                crossed = true;
                 break;
             }
+
+            if dirty
+                || p_stall != 0
+                || self.cpu.halted
+                || self.cpu.irq_inhibit
+                || self.cpu.has_flag(flag::TF)
+                || self.hw.has_pending_irq(self.cpu.flags)
+                || *ran >= max_cycles
+            {
+                probe_dirty = true;
+                break;
+            }
+            if self.cpu == snap {
+                matched = true;
+                break;
+            }
+        }
+
+        if matched && !probe_dirty && !crossed && iter_cycles > 0 {
+            let to_line_end = CYCLES_PER_LINE - self.hw.line_cycles;
+            let max_rem = max_cycles.saturating_sub(*ran);
+            let budget = if self.hw.audio.is_completely_silent() {
+                to_line_end.saturating_sub(1).min(max_rem)
+            } else {
+                let gap =
+                    self.hw.audio.cycles_to_next_event().saturating_sub(self.hw.audio_pending);
+                to_line_end.saturating_sub(1).min(gap.saturating_sub(1)).min(max_rem)
+            };
+            let n = budget / iter_cycles;
+            if n > 0 {
+                let skip = n * iter_cycles;
+                *ran += skip;
+                let s_next_audio = self.hw.audio_pending + skip;
+                if s_next_audio < self.hw.audio.cycles_to_next_event() {
+                    self.hw.audio_pending = s_next_audio;
+                    self.hw.line_cycles += skip;
+                    self.hw.rtc_pending += skip;
+                } else if self.hw.tick(skip) {
+                    return (true, false);
+                }
+            }
+            (false, false)
+        } else {
+            (false, !crossed)
         }
     }
 
@@ -784,5 +1125,147 @@ mod tests {
         let mono = WonderSwan::load_with_model(&rom, Model::WonderSwan).unwrap();
         assert!(!mono.is_color_hardware());
         assert_eq!(mono.hw.sys_ctrl1 & 0x87, 0x85); // WSC bit 1 cleared
+    }
+
+    /// Reference single-instruction, eager-audio frame runner used only by tests to
+    /// verify that HLT fast-skip, busy-wait loop skipping, and deferred audio match
+    /// unoptimized cycle-by-cycle stepping bit-for-bit.
+    fn run_frame_eager(ws: &mut WonderSwan, input: Input) {
+        ws.hw.audio.clear_frame_samples();
+        let newly_pressed = input.bits & !ws.hw.prev_input.bits;
+        ws.hw.prev_input = input;
+        ws.hw.input = input;
+        if newly_pressed != 0 {
+            ws.hw.int_status |= irq::KEYPAD;
+        }
+        let max_cycles = (u32::from(ws.hw.display.lcd_vtotal) + 2) * CYCLES_PER_LINE * 2;
+        let mut ran = 0u32;
+        while ran < max_cycles {
+            let cyc = ws.cpu.step(&mut ws.hw);
+            let stall = ws.hw.dma_stall_cycles;
+            ws.hw.dma_stall_cycles = 0;
+            let step_total = cyc + stall;
+            ran += step_total;
+            ws.hw.flush_audio();
+            let is_64k = ws.hw.ram_is_64k();
+            let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
+            let ram_ref = &ws.hw.ram;
+            let cart_ref = &ws.hw.cart;
+            ws.hw.audio.tick(step_total, ram_ref, ram_mask, |addr| {
+                let a = addr & 0xF_FFFF;
+                if a < 0x1_0000 {
+                    let off = a as usize;
+                    if is_64k || off < 0x4000 { ram_ref[off] } else { 0x90 }
+                } else {
+                    cart_ref.read_mem(a)
+                }
+            });
+            if ws.hw.cart.rtc.present {
+                ws.hw.cart.rtc.tick(step_total);
+            }
+            let mut finished = false;
+            ws.hw.line_cycles += step_total;
+            while ws.hw.line_cycles >= CYCLES_PER_LINE {
+                ws.hw.line_cycles -= CYCLES_PER_LINE;
+                if ws.hw.end_scanline() {
+                    finished = true;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn hlt_and_poll_loop_skipping_match_eager_execution() {
+        // Program 1: HLT waiting for VBlank while Ch1 plays a wavetable tone.
+        let mut hlt_rom = vec![0x90; 65_536];
+        #[rustfmt::skip]
+        let code1: &[u8] = &[
+            0x31, 0xC0,                         // XOR AX, AX
+            0x8E, 0xD8,                         // MOV DS, AX
+            0x8E, 0xD0,                         // MOV SS, AX
+            0xBC, 0x00, 0x20,                   // MOV SP, 0x2000
+            0xB0, 0xE0, 0xE6, 0x60,             // WSC 4bpp packed
+            0xC7, 0x06, 0x40, 0x00, 0x0F, 0xF0, // wavetable bytes at 0x0040
+            0xB0, 0x01, 0xE6, 0x8F,             // wave_base = 0x0040
+            0xB0, 0xE0, 0xE6, 0x80,             // freq lo
+            0xB0, 0x07, 0xE6, 0x81,             // freq hi (period = 32)
+            0xB0, 0xFF, 0xE6, 0x88,             // Ch1 vol = 0xFF
+            0xB0, 0x09, 0xE6, 0x91,             // output enable
+            0xB0, 0x01, 0xE6, 0x90,             // Ch1 enable
+            0xC7, 0x06, 0x38, 0x00, 0x00, 0x01, // VBlank vector -> F000:0100
+            0xC7, 0x06, 0x3A, 0x00, 0x00, 0xF0,
+            0xB0, 0x08, 0xE6, 0xB0,             // int_base = 0x08
+            0xB0, 0x40, 0xE6, 0xB2,             // enable VBlank IRQ
+            0xFB,                               // STI
+            0xF4,                               // HLT
+            0xEB, 0xFD,                         // JMP -3
+        ];
+        hlt_rom[..code1.len()].copy_from_slice(code1);
+        hlt_rom[0x0100..0x0109]
+            .copy_from_slice(&[0xFF, 0x06, 0x00, 0x02, 0xB0, 0x40, 0xE6, 0xB6, 0xCF]);
+        hlt_rom[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0x00, 0x00, 0x00, 0xF0]);
+        hlt_rom[0xFFF7] = 0x01;
+
+        let mut fast = WonderSwan::load(&hlt_rom).unwrap();
+        let mut eager = WonderSwan::load(&hlt_rom).unwrap();
+        for _ in 0..4 {
+            fast.run_frame(Input::NONE);
+            run_frame_eager(&mut eager, Input::NONE);
+            assert_eq!(fast.cpu, eager.cpu);
+            assert_eq!(fast.ram_hash(), eager.ram_hash());
+            assert_eq!(fast.framebuffer(), eager.framebuffer());
+            assert_eq!(fast.audio(), eager.audio());
+        }
+
+        // Program 2: Active polling loop on port 0x02 (cur_line) + a counting DEC CX; JNZ loop
+        // (which MUST NOT be falsely skipped) while Ch1 plays audio.
+        let mut poll_rom = vec![0x90; 65_536];
+        #[rustfmt::skip]
+        let code2: &[u8] = &[
+            0x31, 0xC0,                         // XOR AX, AX
+            0x8E, 0xD8,                         // MOV DS, AX
+            0x8E, 0xD0,                         // MOV SS, AX
+            0xBC, 0x00, 0x20,                   // MOV SP, 0x2000
+            0xB0, 0xE0, 0xE6, 0x60,             // WSC 4bpp packed
+            0xC7, 0x06, 0x40, 0x00, 0x0F, 0xF0, // wavetable bytes
+            0xB0, 0x01, 0xE6, 0x8F,
+            0xB0, 0xD0, 0xE6, 0x80,             // period = 48
+            0xB0, 0x07, 0xE6, 0x81,
+            0xB0, 0xEE, 0xE6, 0x88,
+            0xB0, 0x09, 0xE6, 0x91,
+            0xB0, 0x01, 0xE6, 0x90,
+            // main_loop: wait until cur_line == 144 (pure polling loop)
+            0xE4, 0x02,                         // IN AL, 0x02
+            0x3C, 0x90,                         // CMP AL, 144
+            0x75, 0xFA,                         // JNE -6
+            // Counting loop that modifies CX (must NOT be skipped!)
+            0xB9, 0x20, 0x00,                   // MOV CX, 32
+            0x49,                               // DEC CX
+            0x75, 0xFD,                         // JNZ -3
+            0xFF, 0x06, 0x00, 0x02,             // INC WORD [0x0200]
+            // Wait until cur_line == 0 (pure polling loop)
+            0xE4, 0x02,                         // IN AL, 0x02
+            0x3C, 0x00,                         // CMP AL, 0
+            0x75, 0xFA,                         // JNE -6
+            0xEB, 0xE4,                         // JMP back to main_loop
+        ];
+        poll_rom[..code2.len()].copy_from_slice(code2);
+        poll_rom[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0x00, 0x00, 0x00, 0xF0]);
+        poll_rom[0xFFF7] = 0x01;
+
+        let mut fast2 = WonderSwan::load(&poll_rom).unwrap();
+        let mut eager2 = WonderSwan::load(&poll_rom).unwrap();
+        for _ in 0..4 {
+            fast2.run_frame(Input::NONE);
+            run_frame_eager(&mut eager2, Input::NONE);
+            assert_eq!(fast2.cpu, eager2.cpu);
+            assert_eq!(fast2.ram_hash(), eager2.ram_hash());
+            assert_eq!(fast2.framebuffer(), eager2.framebuffer());
+            assert_eq!(fast2.audio(), eager2.audio());
+        }
+        assert_eq!(u16::from_le_bytes([fast2.hw.ram[0x0200], fast2.hw.ram[0x0201]]), 4);
     }
 }
