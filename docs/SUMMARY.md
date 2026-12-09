@@ -14,3 +14,4 @@
 # Hardware and formats
 
 - [The hardware](hw/README.md)
+- [NEC V30MZ CPU](hw/cpu.md)
