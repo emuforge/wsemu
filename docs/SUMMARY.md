@@ -18,3 +18,4 @@
 - [Memory, cartridges, EEPROM, and RTC](hw/memory-and-cartridges.md)
 - [Display controller (PPU)](hw/display.md)
 - [Audio engine (APU)](hw/audio.md)
+- [Built-in boot ROM replacement](hw/boot.md)
