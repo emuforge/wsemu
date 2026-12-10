@@ -20,21 +20,21 @@
 
 /// Bit flags representing physical WonderSwan buttons.
 pub mod button {
-    /// X1 (horizontal up / vertical right).
+    /// X1 (horizontal up / 90°-CCW vertical left).
     pub const X1: u16 = 1 << 0;
-    /// X2 (horizontal right / vertical down).
+    /// X2 (horizontal right / 90°-CCW vertical up).
     pub const X2: u16 = 1 << 1;
-    /// X3 (horizontal down / vertical left).
+    /// X3 (horizontal down / 90°-CCW vertical right).
     pub const X3: u16 = 1 << 2;
-    /// X4 (horizontal left / vertical up).
+    /// X4 (horizontal left / 90°-CCW vertical down).
     pub const X4: u16 = 1 << 3;
-    /// Y1 (horizontal up / vertical right).
+    /// Y1 (horizontal up / 90°-CCW vertical left).
     pub const Y1: u16 = 1 << 4;
-    /// Y2 (horizontal right / vertical down).
+    /// Y2 (horizontal right / 90°-CCW vertical up).
     pub const Y2: u16 = 1 << 5;
-    /// Y3 (horizontal down / vertical left).
+    /// Y3 (horizontal down / 90°-CCW vertical right).
     pub const Y3: u16 = 1 << 6;
-    /// Y4 (horizontal left / vertical up).
+    /// Y4 (horizontal left / 90°-CCW vertical down).
     pub const Y4: u16 = 1 << 7;
     /// Start button.
     pub const START: u16 = 1 << 8;

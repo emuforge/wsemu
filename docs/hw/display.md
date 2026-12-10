@@ -31,8 +31,11 @@ transparent.
   (bit 13: `1` in front of Screen 2, `0` behind Screen 2), and sprite window
   clipping (`0x0C..=0x0F`, bit 12: `0` draw inside window, `1` draw outside
   window — matching Screen 2 window bit 4).
-- **Orientation:** Cartridges with vertical orientation rotate the rendered
+- **Orientation:** Cartridges in vertical orientation rotate the rendered
   `224×144` framebuffer 90° counter-clockwise to `144×224` at presentation time.
+  In `Auto` mode, orientation follows the `LCD_ICON` (`0x15`) vertical (bit 1)
+  and horizontal (bit 2) indicators when exclusively set, falling back to the
+  cartridge footer orientation bit (`0x0C` bit 0) otherwise.
 
 ## Sources and known simplifications
 

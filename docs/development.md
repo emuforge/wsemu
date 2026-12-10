@@ -25,8 +25,10 @@ cargo run --release -p wsemu -- /path/to/game.wsc
 ```
 
 Default controls map `X1–X4` to the D-pad (`up/right/down/left`), `A`/`B`/`Start`
-to `east`/`south`/`start`, and `Y1–Y4` to `north`/`r1`/`west`/`l1` (in vertical
-mode, the D-pad rotates onto `Y4/Y1/Y2/Y3`). All controls can be remapped in the
+to `east`/`south`/`start`, and `Y1–Y4` to `north`/`r1`/`west`/`l1`. In vertical
+mode (90° CCW), the D-pad rotates onto the left-hand `Y` cluster (`Y2/Y3/Y4/Y1`),
+the four face buttons map by position onto the right-hand `X` cluster
+(`north=X2`, `east=X3`, `south=X4`, `west=X1`), and `A`/`B` move to `r1`/`l1`. All controls can be remapped in the
 overlay menu (`F1` / `Escape` / `guide`). Settings in the menu select
 **Orientation** (`Auto`, `Horizontal`, `Vertical (90° CCW)`) and **Console Model**
 (`Auto`, `WonderSwan (Mono)`, `WonderSwan Color`, applied at reset).

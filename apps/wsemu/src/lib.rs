@@ -48,20 +48,23 @@ const HORIZ_BITS: [u16; 11] = [
     ws_btn::Y4,
 ];
 
-/// In vertical orientation (rotated 90° CCW), D-pad directions map naturally
-/// onto the lower-left `Y` cluster (`Y4` = up, `Y1` = right, `Y2` = down, `Y3` = left).
+/// In vertical orientation (rotated 90° CCW), the left-hand `Y` cluster sits under
+/// the D-pad (`Y2` = up, `Y3` = right, `Y4` = down, `Y1` = left), the right-hand `X`
+/// cluster sits under the four face buttons by position (`X2` = north, `X3` = east,
+/// `X4` = south, `X1` = west), and `A`/`B` (at the top of the rotated handheld) move
+/// to `r1`/`l1`.
 const VERT_BITS: [u16; 11] = [
-    ws_btn::Y4,
-    ws_btn::Y1,
     ws_btn::Y2,
     ws_btn::Y3,
-    ws_btn::A,
-    ws_btn::B,
-    ws_btn::START,
-    ws_btn::X4,
-    ws_btn::X1,
-    ws_btn::X2,
+    ws_btn::Y4,
+    ws_btn::Y1,
     ws_btn::X3,
+    ws_btn::X4,
+    ws_btn::START,
+    ws_btn::X2,
+    ws_btn::A,
+    ws_btn::X1,
+    ws_btn::B,
 ];
 
 static SETTINGS: [Setting; 2] = [
@@ -96,8 +99,8 @@ pub static EMULATOR: Emulator = Emulator {
     settings: &SETTINGS,
     help: "\
 D-pad or left stick: X1–X4 (Horizontal) / Y1–Y4 (Vertical)
-East / South / Start: A, B and Start
-North / R1 / West / L1: secondary Y1–Y4 (or X1–X4 in Vertical)",
+East / South / North / West: A, B, Y1, Y3 (Horizontal) / X3, X4, X2, X1 (Vertical)
+R1 / L1 / Start: Y2, Y4 (Horizontal) or A, B (Vertical) and Start",
     load: |game, start| Ok(Box::new(Game::load(game, start)?)),
 };
 
@@ -258,4 +261,25 @@ pub fn main() -> std::process::ExitCode {
 #[unsafe(no_mangle)]
 fn android_main(app: forge_app::standalone::AndroidApp) {
     forge_app::standalone::android_main_with_paths(&EMULATOR, Game::open, app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_button_table_matches_90_degree_ccw_console_rotation() {
+        // Rotating the WonderSwan 90° CCW places horizontal Right at Top (Up),
+        // Down at Right, Left at Bottom (Down), and Up at Left. The Y diamond sits
+        // under the D-pad, the X diamond sits under the four face buttons (north/east/
+        // south/west = X2/X3/X4/X1), and A/B move to the top shoulders (r1/l1).
+        assert_eq!(&VERT_BITS[0..4], &[ws_btn::Y2, ws_btn::Y3, ws_btn::Y4, ws_btn::Y1]);
+        assert_eq!(VERT_BITS[4], ws_btn::X3); // east
+        assert_eq!(VERT_BITS[5], ws_btn::X4); // south
+        assert_eq!(VERT_BITS[6], ws_btn::START);
+        assert_eq!(VERT_BITS[7], ws_btn::X2); // north
+        assert_eq!(VERT_BITS[8], ws_btn::A); // r1
+        assert_eq!(VERT_BITS[9], ws_btn::X1); // west
+        assert_eq!(VERT_BITS[10], ws_btn::B); // l1
+    }
 }

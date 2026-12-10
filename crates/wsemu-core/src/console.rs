@@ -908,9 +908,17 @@ impl WonderSwan {
         &self.hw.cart.header
     }
 
-    /// Default orientation declared by the cartridge footer.
+    /// Effective screen orientation for `Auto` mode: follows the `LCD_ICON` (`0x15`)
+    /// vertical (bit 1) and horizontal (bit 2) indicators when exactly one is set,
+    /// falling back to the cartridge footer orientation otherwise.
+    ///
+    /// Source: WSdev Wiki (`ws.nesdev.org`), "I/O port 0x15 (LCD_ICON)".
     pub const fn orientation(&self) -> Orientation {
-        self.hw.cart.header.orientation
+        match self.hw.display.lcd_icons & 0x06 {
+            0x02 => Orientation::Vertical,
+            0x04 => Orientation::Horizontal,
+            _ => self.hw.cart.header.orientation,
+        }
     }
 
     /// True if currently running as WonderSwan Color hardware.
@@ -1311,5 +1319,31 @@ mod tests {
             ws.run_frame(Input::NONE);
         }
         assert_eq!(u16::from_le_bytes([ws.hw.ram[0x0200], ws.hw.ram[0x0201]]), 3);
+    }
+
+    #[test]
+    fn orientation_follows_lcd_icon_port_and_falls_back_to_cartridge_footer() {
+        for vertical_footer in [false, true] {
+            let mut rom = demo_rom();
+            rom[0xFFF0 + 12] = u8::from(vertical_footer);
+            let default_orient =
+                if vertical_footer { Orientation::Vertical } else { Orientation::Horizontal };
+            let mut ws = WonderSwan::load(&rom).unwrap();
+
+            assert_eq!(ws.orientation(), default_orient);
+
+            // Bit 1 (0x02) = vertical orientation icon; bit 2 (0x04) = horizontal icon.
+            ws.hw.display.write_port(0x15, 0x02, true);
+            assert_eq!(ws.orientation(), Orientation::Vertical);
+
+            ws.hw.display.write_port(0x15, 0x04, true);
+            assert_eq!(ws.orientation(), Orientation::Horizontal);
+
+            // Neither or both orientation icon bits set falls back to cartridge footer.
+            ws.hw.display.write_port(0x15, 0x00, true);
+            assert_eq!(ws.orientation(), default_orient);
+            ws.hw.display.write_port(0x15, 0x06, true);
+            assert_eq!(ws.orientation(), default_orient);
+        }
     }
 }
