@@ -26,8 +26,10 @@ pub enum Model {
     Auto,
     /// Original monochrome Bandai WonderSwan (ASWAN, 16 KiB RAM, 1 Kbit internal EEPROM).
     WonderSwan,
-    /// Bandai WonderSwan Color / SwanCrystal (SPHINX, 64 KiB RAM, 16 Kbit internal EEPROM).
+    /// Bandai WonderSwan Color (SPHINX, 64 KiB RAM, 16 Kbit internal EEPROM).
     WonderSwanColor,
+    /// Bandai SwanCrystal (SPHINX2, 64 KiB RAM, 16 Kbit internal EEPROM, active-matrix TFT).
+    SwanCrystal,
 }
 
 /// Interrupt bit positions in `0xB2` (`INT_ENABLE`), `0xB4` (`INT_STATUS`), and `0xB6` (`INT_ACK`).
@@ -622,6 +624,8 @@ pub struct WonderSwan {
     pub hw: Hardware,
     /// Configured model selection.
     pub model: Model,
+    /// Configured system language preference (`false` = English, `true` = Japanese).
+    pub language_japanese: bool,
     /// Deterministic SHA-1 title identifier of the loaded ROM (40 hex chars).
     pub rom_sha1: String,
 }
@@ -636,7 +640,7 @@ impl WonderSwan {
     pub fn load_with_model(rom: &[u8], model: Model) -> Result<Self, &'static str> {
         let cart = Cartridge::load(rom)?;
         let is_color_hw = match model {
-            Model::Auto | Model::WonderSwanColor => true,
+            Model::Auto | Model::WonderSwanColor | Model::SwanCrystal => true,
             Model::WonderSwan => false,
         };
         let ieep_kind = if is_color_hw { EepromKind::Kbit16 } else { EepromKind::Kbit1 };
@@ -689,7 +693,7 @@ impl WonderSwan {
             frame_count: 0,
         };
 
-        Ok(Self { cpu, hw, model, rom_sha1: sha1_hex(rom) })
+        Ok(Self { cpu, hw, model, language_japanese: false, rom_sha1: sha1_hex(rom) })
     }
 
     /// Reset the console (preserving cartridge save memory and internal EEPROM contents).
@@ -921,9 +925,24 @@ impl WonderSwan {
         }
     }
 
-    /// True if currently running as WonderSwan Color hardware.
+    /// True if currently running as WonderSwan Color or SwanCrystal hardware.
     pub const fn is_color_hardware(&self) -> bool {
         self.hw.is_color_hw
+    }
+
+    /// Set whether stereo headphones are plugged into the audio output jack (`0x91` bit 7).
+    pub fn set_headphones_connected(&mut self, connected: bool) {
+        self.hw.audio.headphones_connected = connected;
+    }
+
+    /// Set the system language preference (`false` = English, `true` = Japanese).
+    pub fn set_language_japanese(&mut self, japanese: bool) {
+        self.language_japanese = japanese;
+    }
+
+    /// Current system language preference (`false` = English, `true` = Japanese).
+    pub const fn is_language_japanese(&self) -> bool {
+        self.language_japanese
     }
 
     /// Exact console frame rate in Hz (`3_072_000 / (256 * (vtotal + 1))`, ~75.47 Hz default).

@@ -13,9 +13,14 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["activity"]
+default = ["activity", "lcd", "palettes", "audio_filter", "lcd_icons"]
 activity = []
+lcd = ["dep:forge-extra-lcd"]
+palettes = []
+audio_filter = []
+lcd_icons = []
 
 [dependencies]
 forge-app.workspace = true
+forge-extra-lcd = { workspace = true, optional = true }
 wsemu-core = { path = "../../crates/wsemu-core" }

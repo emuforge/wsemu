@@ -17,5 +17,5 @@ name = "wsemu_libretro"
 crate-type = ["cdylib"]
 
 [dependencies]
-wsemu = { path = "../wsemu", default-features = false }
+wsemu = { path = "../wsemu", default-features = false, features = ["lcd", "palettes", "audio_filter", "lcd_icons"] }
 forge-libretro.workspace = true

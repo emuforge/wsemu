@@ -96,6 +96,8 @@ pub struct Audio {
     pub mix_count: u32,
     /// Output stereo PCM samples generated for the current frame (`[L, R, L, R, ...]`).
     pub samples: Vec<i16>,
+    /// Whether stereo headphones are plugged into the headphone adapter (`0x91` bit 7).
+    pub headphones_connected: bool,
 
     // Derived cache (not serialized; invalidated on any state change or load_state).
     cached_mix: (i32, i32),
@@ -143,6 +145,7 @@ impl Audio {
             mix_r: 0,
             mix_count: 0,
             samples: Vec::with_capacity(1400),
+            headphones_connected: true,
             cached_mix: (0, 0),
             mix_dirty: true,
             next_event_cycles: CYCLES_PER_SAMPLE,
@@ -151,7 +154,9 @@ impl Audio {
 
     /// Reset audio state.
     pub fn reset(&mut self) {
+        let headphones_connected = self.headphones_connected;
         *self = Self::new();
+        self.headphones_connected = headphones_connected;
     }
 
     /// Clear per-frame output buffer before running the next frame.
@@ -240,7 +245,13 @@ impl Audio {
             0x8E => self.noise_ctrl,
             0x8F => self.wave_base,
             0x90 => self.ctrl,
-            0x91 => self.output_ctrl | 0x80, // headphones present for stereo output
+            0x91 => {
+                if self.headphones_connected {
+                    self.output_ctrl | 0x80
+                } else {
+                    self.output_ctrl & !0x80
+                }
+            }
             0x92 => self.lfsr as u8,
             0x93 => ((self.lfsr >> 8) & 0x7F) as u8,
             0x94 => self.voice_vol,
