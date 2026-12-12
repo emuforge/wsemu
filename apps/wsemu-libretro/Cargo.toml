@@ -18,4 +18,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wsemu = { path = "../wsemu", default-features = false, features = ["lcd", "palettes", "audio_filter", "lcd_icons"] }
+wsemu-core = { path = "../../crates/wsemu-core" }
+forge-c.workspace = true
 forge-libretro.workspace = true

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" aria-label="WonderSwan handheld controller">
+  <defs>
+    <linearGradient id="wsShell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="wsBezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151C28"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="wsLcd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3B4954"/>
+      <stop offset="100%" stop-color="#28333D"/>
+    </linearGradient>
+  </defs>
+  <!-- Top cartridge bay ridge -->
+  <rect x="136" y="30" width="128" height="10" rx="3" fill="#475569" stroke="#94A3B8" stroke-width="1.5"/>
+  <!-- Outer WonderSwan horizontal handheld silhouette -->
+  <path d="M58 38 H342 C360 38 370 52 370 72 V188 C370 210 356 224 334 224 H66 C44 224 30 210 30 188 V72 C30 52 40 38 58 38 Z" fill="url(#wsShell)" stroke="#CBD5E1" stroke-width="2"/>
+  <!-- Subtle inner ergonomic contour -->
+  <path d="M52 46 H348 C358 46 362 54 362 68 V192 C362 206 352 216 336 216 H64 C48 216 38 206 38 192 V68 C38 54 42 46 52 46 Z" fill="none" stroke="#475569" stroke-width="1.2"/>
+  <!-- Wide LCD screen bezel and display window -->
+  <rect x="140" y="52" width="166" height="106" rx="8" fill="url(#wsBezel)" stroke="#64748B" stroke-width="1.6"/>
+  <rect x="152" y="62" width="142" height="86" rx="3" fill="url(#wsLcd)" stroke="#475569" stroke-width="1.4"/>
+  <!-- Subtle LCD status strip line at bottom of screen -->
+  <line x1="158" y1="142" x2="288" y2="142" stroke="#64748B" stroke-width="1" opacity="0.6"/>
+  <!-- Upper-left Y1-Y4 directional button cluster -->
+  <circle cx="84" cy="92" r="32" fill="#17202E" stroke="#64748B" stroke-width="1.6"/>
+  <circle cx="84" cy="92" r="8" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <!-- Y1 (top), Y2 (right), Y3 (bottom), Y4 (left) -->
+  <circle cx="84" cy="72" r="9.5" fill="#334155" stroke="#CBD5E1" stroke-width="1.6"/>
+  <circle cx="104" cy="92" r="9.5" fill="#334155" stroke="#CBD5E1" stroke-width="1.6"/>
+  <circle cx="84" cy="112" r="9.5" fill="#334155" stroke="#CBD5E1" stroke-width="1.6"/>
+  <circle cx="64" cy="92" r="9.5" fill="#334155" stroke="#CBD5E1" stroke-width="1.6"/>
+  <!-- Lower-left X1-X4 directional button cluster -->
+  <circle cx="84" cy="174" r="32" fill="#17202E" stroke="#64748B" stroke-width="1.6"/>
+  <circle cx="84" cy="174" r="8" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+  <!-- X1 (up), X2 (right), X3 (down), X4 (left) -->
+  <circle cx="84" cy="154" r="9.5" fill="#3B495E" stroke="#E2E8F0" stroke-width="1.7"/>
+  <circle cx="104" cy="174" r="9.5" fill="#3B495E" stroke="#E2E8F0" stroke-width="1.7"/>
+  <circle cx="84" cy="194" r="9.5" fill="#3B495E" stroke="#E2E8F0" stroke-width="1.7"/>
+  <circle cx="64" cy="174" r="9.5" fill="#3B495E" stroke="#E2E8F0" stroke-width="1.7"/>
+  <!-- Decorative power & sound pills below screen left -->
+  <rect x="148" y="188" width="18" height="10" rx="5" fill="#253041" stroke="#64748B" stroke-width="1.2"/>
+  <rect x="174" y="188" width="18" height="10" rx="5" fill="#253041" stroke="#64748B" stroke-width="1.2"/>
+  <!-- Start pill button -->
+  <rect x="206" y="187" width="36" height="13" rx="6.5" fill="#334155" stroke="#CBD5E1" stroke-width="1.6"/>
+  <!-- Right side B (lower-left) and A (upper-right) face buttons -->
+  <circle cx="302" cy="184" r="14" fill="#DC2626" stroke="#FCA5A5" stroke-width="1.8"/>
+  <circle cx="338" cy="160" r="14" fill="#DC2626" stroke="#FCA5A5" stroke-width="1.8"/>
+  <!-- Decorative speaker perforations on lower right -->
+  <circle cx="332" cy="194" r="1.8" fill="#64748B"/>
+  <circle cx="340" cy="194" r="1.8" fill="#64748B"/>
+  <circle cx="348" cy="194" r="1.8" fill="#64748B"/>
+  <circle cx="336" cy="202" r="1.8" fill="#64748B"/>
+  <circle cx="344" cy="202" r="1.8" fill="#64748B"/>
+</svg>

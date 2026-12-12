@@ -1,0 +1,114 @@
+version = 1
+emulator = "wsemu"
+viewbox = [400, 260]
+
+[[control]]
+id = "x1 (up)"
+label = "X1 (Up)"
+group = "dpad"
+shape = "circle"
+x = 0.210
+y = 0.592
+r = 0.025
+analog = false
+
+[[control]]
+id = "x2 (right)"
+label = "X2 (Right)"
+group = "dpad"
+shape = "circle"
+x = 0.260
+y = 0.669
+r = 0.025
+analog = false
+
+[[control]]
+id = "x3 (down)"
+label = "X3 (Down)"
+group = "dpad"
+shape = "circle"
+x = 0.210
+y = 0.746
+r = 0.025
+analog = false
+
+[[control]]
+id = "x4 (left)"
+label = "X4 (Left)"
+group = "dpad"
+shape = "circle"
+x = 0.160
+y = 0.669
+r = 0.025
+analog = false
+
+[[control]]
+id = "a"
+label = "A"
+group = "face"
+shape = "circle"
+x = 0.845
+y = 0.615
+r = 0.035
+analog = false
+
+[[control]]
+id = "b"
+label = "B"
+group = "face"
+shape = "circle"
+x = 0.755
+y = 0.708
+r = 0.035
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+shape = "pill"
+x = 0.560
+y = 0.744
+w = 0.090
+h = 0.050
+analog = false
+
+[[control]]
+id = "y1"
+label = "Y1"
+group = "face"
+shape = "circle"
+x = 0.210
+y = 0.277
+r = 0.025
+analog = false
+
+[[control]]
+id = "y2"
+label = "Y2"
+group = "face"
+shape = "circle"
+x = 0.260
+y = 0.354
+r = 0.025
+analog = false
+
+[[control]]
+id = "y3"
+label = "Y3"
+group = "face"
+shape = "circle"
+x = 0.210
+y = 0.431
+r = 0.025
+analog = false
+
+[[control]]
+id = "y4"
+label = "Y4"
+group = "face"
+shape = "circle"
+x = 0.160
+y = 0.354
+r = 0.025
+analog = false
