@@ -24,10 +24,15 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
   sheets), public test suites, and what games do from outside. Pass these limits
   to every subagent.
 - **Scope:** Bandai WonderSwan (ASWAN), WonderSwan Color (SPHINX), and
-  SwanCrystal (SPHINX2) — `.ws` and `.wsc` cartridges. Pocket Challenge V2 is
+  SwanCrystal (SPHINX2) - `.ws` and `.wsc` cartridges. Pocket Challenge V2 is
   explicitly out of scope.
-- `docs/status.md` says what works, `docs/features.md` which features there are,
-  and `ROADMAP.md` what comes next. Keep them true.
+- Keep `docs/` in sync with the code in the same piece of work (`docs/overview.md`, `docs/using.md`,
+  `docs/status.md`, `docs/features.md`, `docs/development.md`, `docs/releasing.md`,
+  `docs/releases.md`, `docs/architecture.md`, `docs/savestates.md`, `docs/performance.md`,
+  `docs/how-it-was-made.md`, and `docs/hw/*.md`), along with `ROADMAP.md`. Always update
+  `docs/releases.md` on `main` before tagging a stable release. Never put per-game compatibility
+  counts or test outcomes in `docs/`, never use raw HTML or em dashes (U+2014), and verify with
+  `forge-docs check .`.
 - `ATTRIBUTION.md` credits every public document and test suite this rests on.
 
 ## Code
