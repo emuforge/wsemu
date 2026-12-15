@@ -557,14 +557,24 @@ impl Audio {
             if cycles >= self.ch_timer[ch] {
                 let period = (2048u32 - u32::from(self.freq[ch] & 0x07FF)).max(1);
                 let elapsed = cycles - self.ch_timer[ch];
-                let steps = 1 + elapsed / period;
-                self.ch_timer[ch] = period - (elapsed % period);
+                let steps = if elapsed < period {
+                    self.ch_timer[ch] = period - elapsed;
+                    1
+                } else {
+                    self.ch_timer[ch] = period - (elapsed % period);
+                    1 + elapsed / period
+                };
                 self.ch_pos[ch] = self.ch_pos[ch].wrapping_add(steps as u8) & 0x1F;
                 if ch == 3 && (self.ctrl & 0x80 != 0) && (self.noise_ctrl & 0x10 != 0) {
                     let tap = NOISE_TAPS[usize::from(self.noise_ctrl & 0x07)];
-                    for _ in 0..steps.min(64) {
+                    if steps == 1 {
                         let fb = ((self.lfsr >> 7) ^ (self.lfsr >> tap) ^ 1) & 1;
                         self.lfsr = ((self.lfsr << 1) | fb) & 0x7FFF;
+                    } else {
+                        for _ in 0..steps.min(64) {
+                            let fb = ((self.lfsr >> 7) ^ (self.lfsr >> tap) ^ 1) & 1;
+                            self.lfsr = ((self.lfsr << 1) | fb) & 0x7FFF;
+                        }
                     }
                 }
                 if (self.output_ctrl & 0x09 != 0) && self.vol[ch] != 0 {
@@ -749,6 +759,37 @@ mod tests {
             assert_eq!(eager.ch_timer, lazy.ch_timer, "ch_timer diverged in case {case}");
             assert_eq!(eager.lfsr, lazy.lfsr, "lfsr diverged in case {case}");
             assert_eq!(eager.freq, lazy.freq, "freq diverged in case {case}");
+        }
+    }
+
+    #[test]
+    fn channel_single_step_and_multi_step_reloads_match_exact_arithmetic() {
+        let ram = [0u8; 65_536];
+        for period in [1u32, 2, 7, 16, 64, 256] {
+            let freq = (2048 - period) as u16;
+            for elapsed in [0u32, 1, period.saturating_sub(1), period, period + 1, period * 3 + 2] {
+                let mut a = Audio::new();
+                a.freq[3] = freq;
+                a.ch_timer[3] = 5;
+                a.ch_pos[3] = 9;
+                a.ctrl = 0x88; // Ch4 enabled + noise mode
+                a.noise_ctrl = 0x13; // noise enabled, tap 3
+                a.lfsr = 0x2A55;
+                let cycles = 5 + elapsed;
+                let want_steps = 1 + elapsed / period;
+                let want_timer = period - (elapsed % period);
+                let want_pos = 9u8.wrapping_add(want_steps as u8) & 0x1F;
+                let mut want_lfsr = 0x2A55u16;
+                let tap = NOISE_TAPS[3];
+                for _ in 0..want_steps.min(64) {
+                    let fb = ((want_lfsr >> 7) ^ (want_lfsr >> tap) ^ 1) & 1;
+                    want_lfsr = ((want_lfsr << 1) | fb) & 0x7FFF;
+                }
+                a.step_channels(cycles, &mut |_| ram[0]);
+                assert_eq!(a.ch_timer[3], want_timer, "period={period} elapsed={elapsed}");
+                assert_eq!(a.ch_pos[3], want_pos, "period={period} elapsed={elapsed}");
+                assert_eq!(a.lfsr, want_lfsr, "period={period} elapsed={elapsed}");
+            }
         }
     }
 }
