@@ -213,6 +213,7 @@ impl WonderSwan {
         candidate.cpu.clear_prefetch();
         candidate.hw.cart.rebuild_seg_table();
         candidate.hw.display.invalidate_palettes();
+        candidate.hw.display.rebuild_oam_cache();
         candidate.hw.audio.invalidate_cache();
         candidate.hw.audio_pending = 0;
         candidate.hw.rtc_pending = 0;
