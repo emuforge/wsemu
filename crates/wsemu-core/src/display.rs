@@ -243,7 +243,7 @@ impl Display {
 
     /// Latch the active sprite attribute table from internal RAM into `oam_latch`
     /// at the start of VBlank (hardware fetches OAM once per frame).
-    pub fn latch_oam(&mut self, ram: &[u8]) {
+    pub fn latch_oam(&mut self, ram: &[u8; 65_536]) {
         let base = if self.is_color_mode() {
             usize::from(self.spr_base & 0x3F) << 9
         } else {
@@ -261,7 +261,7 @@ impl Display {
     }
 
     #[inline]
-    fn ensure_palettes(&mut self, ram: &[u8], mode: VideoMode) {
+    fn ensure_palettes(&mut self, ram: &[u8; 65_536], mode: VideoMode) {
         match mode {
             VideoMode::Mono2bpp => {
                 if self.mono_pal_dirty {
@@ -303,7 +303,7 @@ impl Display {
     }
 
     /// Render visible scanline `y` (`0..144`) into `self.framebuffer`.
-    pub fn render_scanline(&mut self, y: usize, ram: &[u8]) {
+    pub fn render_scanline(&mut self, y: usize, ram: &[u8; 65_536]) {
         if y >= SCREEN_HEIGHT {
             return;
         }
@@ -386,7 +386,7 @@ impl Display {
     fn draw_tilemap_line(
         &self,
         y: usize,
-        ram: &[u8],
+        ram: &[u8; 65_536],
         ram_mask: usize,
         mode: VideoMode,
         map_base: usize,
@@ -537,7 +537,7 @@ impl Display {
     fn draw_sprites_line(
         &self,
         y: usize,
-        ram: &[u8],
+        ram: &[u8; 65_536],
         ram_mask: usize,
         mode: VideoMode,
         scr2_opaque: &[bool; SCREEN_WIDTH],
@@ -678,7 +678,7 @@ const fn build_planar_lut(flip: bool) -> [u64; 256] {
 /// Decode all 8 colour indices of one tile row at once (applying `hflip` when set).
 #[inline(always)]
 fn decode_tile_row(
-    ram: &[u8],
+    ram: &[u8; 65_536],
     ram_mask: usize,
     mode: VideoMode,
     bank: usize,
@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn color_4bpp_packed_tile_and_sprite_render_expected_pixels() {
-        let mut ram = vec![0u8; 65_536];
+        let mut ram = Box::new([0u8; 65_536]);
         let mut disp = Display::new();
         disp.write_port(0x60, 0xE0, true); // 4bpp packed colour mode
         disp.write_port(0x00, 0x05, true); // Screen 1 + Sprites enabled
@@ -782,7 +782,7 @@ mod tests {
 
     #[test]
     fn screen2_window_clips_inside_or_outside_per_bits_4_and_5() {
-        let mut ram = vec![0u8; 65_536];
+        let mut ram = Box::new([0u8; 65_536]);
         let mut disp = Display::new();
         disp.write_port(0x60, 0xE0, true);
         disp.write_port(0x07, 0x20, true); // Screen 2 at 0x1000
@@ -813,7 +813,7 @@ mod tests {
 
     #[test]
     fn sprite_window_bit12_clips_inside_when_0_and_outside_when_1() {
-        let mut ram = vec![0u8; 65_536];
+        let mut ram = Box::new([0u8; 65_536]);
         let mut disp = Display::new();
         disp.write_port(0x60, 0xE0, true); // 4bpp packed
         disp.write_port(0x00, 0x0C, true); // Sprites + Sprite window enabled
@@ -860,7 +860,7 @@ mod tests {
 
     #[test]
     fn planar_lut_matches_reference_bit_extraction() {
-        let mut ram = vec![0u8; 65_536];
+        let mut ram = Box::new([0u8; 65_536]);
         let mut seed = 0xCAFE_BABE_1234_5678u64;
         for b in &mut ram[0x2000..0xC000] {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);

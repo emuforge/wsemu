@@ -254,6 +254,16 @@ impl Cartridge {
         u16::from_le_bytes([self.rom[idx], self.rom[idx + 1]])
     }
 
+    /// Borrow a contiguous ROM byte slice within a single 64 KiB physical segment (`2..=15`).
+    /// Caller guarantees `(addr >> 16) >= 2` and `((addr & 0xFFFF) as usize) + len <= 0x1_0000`.
+    #[inline(always)]
+    pub fn rom_slice(&self, addr: u32, len: usize) -> &[u8] {
+        let seg = ((addr >> 16) & 0x0F) as usize;
+        let off = (addr & 0xFFFF) as usize;
+        let idx = self.rom_seg_base[seg] + off;
+        &self.rom[idx..idx + len]
+    }
+
     /// Read a byte from cartridge SRAM (segment 1, 16-bit offset `off`).
     #[inline]
     pub fn read_sram(&self, off: usize) -> u8 {

@@ -132,7 +132,20 @@ fn state_cart(cart: &mut Cartridge, io: &mut StateIo) {
 fn state_hw(hw: &mut Hardware, io: &mut StateIo) {
     io.section(*b"SYS ", 1, |io, _| {
         hw.is_color_hw.state(io);
-        io.blob(&mut hw.ram);
+        if io.loading() {
+            let mut ram_buf = Vec::new();
+            io.blob(&mut ram_buf);
+            if io.failed().is_none() {
+                if ram_buf.len() == 65_536 {
+                    hw.ram.copy_from_slice(&ram_buf);
+                } else {
+                    io.fail("invalid internal RAM size in savestate");
+                }
+            }
+        } else {
+            let mut ram_buf = hw.ram.to_vec();
+            io.blob(&mut ram_buf);
+        }
         hw.sys_ctrl1.state(io);
         hw.sys_ctrl3.state(io);
         hw.gdma_src.state(io);
@@ -189,9 +202,6 @@ impl WonderSwan {
             return Err(err.to_owned());
         }
         // Validate invariants that could otherwise panic on malformed states.
-        if candidate.hw.ram.len() != 65_536 {
-            return Err("invalid internal RAM size in savestate".into());
-        }
         if candidate.hw.display.framebuffer.len()
             != crate::display::SCREEN_WIDTH * crate::display::SCREEN_HEIGHT * 4
         {

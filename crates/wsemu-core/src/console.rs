@@ -58,8 +58,8 @@ pub mod irq {
 pub struct Hardware {
     /// True when emulating WonderSwan Color hardware (SPHINX).
     pub is_color_hw: bool,
-    /// Internal RAM (64 KiB backing buffer; masked to 16 KiB in mono mode).
-    pub ram: Vec<u8>,
+    /// Internal RAM (64 KiB fixed backing buffer; masked to 16 KiB in mono mode).
+    pub ram: Box<[u8; 65_536]>,
     /// Loaded cartridge (ROM, mapper, SRAM, cartridge EEPROM, RTC).
     pub cart: Cartridge,
     /// Display controller (PPU) and RGBA framebuffer.
@@ -204,17 +204,71 @@ impl Hardware {
         let words = u32::from(len / 2);
         let mut src = self.gdma_src & 0xF_FFFE;
         let mut dst = self.gdma_dst & 0xFFFE;
-        for _ in 0..words {
-            let lo = self.read_mem(src);
-            let hi = self.read_mem((src + 1) & 0xF_FFFF);
-            self.write_mem(u32::from(dst), lo);
-            self.write_mem(u32::from(dst.wrapping_add(1)), hi);
-            if dec {
-                src = src.wrapping_sub(2) & 0xF_FFFF;
-                dst = dst.wrapping_sub(2);
+
+        // Contiguous incrementing burst fast path into writable internal RAM:
+        // handles linear ROM (including across 64 KiB segment boundaries) and
+        // non-overlapping RAM-to-RAM transfers with slice copies instead of
+        // word-by-word bus dispatch.
+        let bytes = usize::from(len);
+        let dst_start = usize::from(dst);
+        let dst_end = dst_start + bytes;
+        let ram_limit = if self.ram_is_64k() { 0x1_0000 } else { 0x4000 };
+        let fast_done = if !dec && dst_end <= ram_limit {
+            let src_usize = src as usize;
+            let rom_linear = src >= 0x2_0000 && src_usize + bytes <= 0x10_0000;
+            let ram_disjoint = src_usize + bytes <= ram_limit
+                && (src_usize + bytes <= dst_start || dst_end <= src_usize);
+            if rom_linear || ram_disjoint {
+                let wave_base = (usize::from(self.audio.wave_base) << 6) & (ram_limit - 1);
+                let touches_wave = dst_start < wave_base + 64 && dst_end > wave_base;
+                if self.audio_pending > 0 && (touches_wave || self.audio.sdma_reads_ram()) {
+                    self.flush_audio();
+                }
+                if rom_linear {
+                    let mut rem = bytes;
+                    let mut cur_src = src;
+                    let mut cur_dst = dst_start;
+                    while rem > 0 {
+                        let seg_rem = 0x1_0000 - ((cur_src & 0xFFFF) as usize);
+                        let chunk = rem.min(seg_rem);
+                        self.ram[cur_dst..cur_dst + chunk]
+                            .copy_from_slice(self.cart.rom_slice(cur_src, chunk));
+                        cur_src = cur_src.wrapping_add(chunk as u32) & 0xF_FFFF;
+                        cur_dst += chunk;
+                        rem -= chunk;
+                    }
+                } else {
+                    self.ram.copy_within(src_usize..src_usize + bytes, dst_start);
+                }
+                if dst_end > 0xFE00 {
+                    self.display.mark_color_palette_dirty();
+                }
+                if touches_wave {
+                    self.audio.invalidate_cache();
+                }
+                src = src.wrapping_add(u32::from(len)) & 0xF_FFFF;
+                dst = dst.wrapping_add(len);
+                true
             } else {
-                src = src.wrapping_add(2) & 0xF_FFFF;
-                dst = dst.wrapping_add(2);
+                false
+            }
+        } else {
+            false
+        };
+
+        if !fast_done {
+            for _ in 0..words {
+                let lo = self.read_mem(src);
+                let hi = self.read_mem((src + 1) & 0xF_FFFF);
+                self.write_mem(u32::from(dst), lo);
+                self.write_mem(u32::from(dst.wrapping_add(1)), hi);
+                if dec {
+                    src = src.wrapping_sub(2) & 0xF_FFFF;
+                    dst = dst.wrapping_sub(2);
+                } else {
+                    src = src.wrapping_add(2) & 0xF_FFFF;
+                    dst = dst.wrapping_add(2);
+                }
             }
         }
         self.gdma_src = src;
@@ -234,7 +288,7 @@ impl Hardware {
         self.audio_pending = 0;
         let is_64k = self.ram_is_64k();
         let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
-        let ram_ref = &self.ram;
+        let ram_ref: &[u8] = &self.ram[..];
         let cart_ref = &self.cart;
         self.audio.tick(cycles, ram_ref, ram_mask, |addr| {
             let a = addr & 0xF_FFFF;
@@ -269,7 +323,7 @@ impl Hardware {
             self.audio_pending = 0;
             let is_64k = self.ram_is_64k();
             let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
-            let ram_ref = &self.ram;
+            let ram_ref: &[u8] = &self.ram[..];
             let cart_ref = &self.cart;
             self.audio.tick_deferred(pending, cycles, ram_ref, ram_mask, |addr| {
                 let a = addr & 0xF_FFFF;
@@ -648,11 +702,12 @@ impl WonderSwan {
         boot::init_internal_eeprom(&mut ieep, is_color_hw);
 
         let mut cpu = V30mz::new();
-        let mut ram = vec![0u8; 65_536];
+        let mut ram: Box<[u8; 65_536]> =
+            vec![0u8; 65_536].into_boxed_slice().try_into().expect("64 KiB internal RAM");
         let mut display = Display::new();
         let sys_ctrl1 = boot::apply_handoff(
             &mut cpu,
-            &mut ram,
+            &mut ram[..],
             &mut display,
             &mut ieep,
             &cart.header,
@@ -702,7 +757,7 @@ impl WonderSwan {
         self.hw.audio.reset();
         self.hw.sys_ctrl1 = boot::apply_handoff(
             &mut self.cpu,
-            &mut self.hw.ram,
+            &mut self.hw.ram[..],
             &mut self.hw.display,
             &mut self.hw.ieep,
             &self.hw.cart.header,
@@ -1181,7 +1236,7 @@ mod tests {
             ws.hw.flush_audio();
             let is_64k = ws.hw.ram_is_64k();
             let ram_mask = if is_64k { 0xFFFF } else { 0x3FFF };
-            let ram_ref = &ws.hw.ram;
+            let ram_ref: &[u8] = &ws.hw.ram[..];
             let cart_ref = &ws.hw.cart;
             ws.hw.audio.tick(step_total, ram_ref, ram_mask, |addr| {
                 let a = addr & 0xF_FFFF;
@@ -1364,5 +1419,80 @@ mod tests {
             ws.hw.display.write_port(0x15, 0x06, true);
             assert_eq!(ws.orientation(), default_orient);
         }
+    }
+
+    #[test]
+    fn gdma_burst_matches_word_copy_for_rom_ram_overlap_palette_and_wavetable() {
+        // 2-bank ROM (128 KiB) with distinct bytes across both banks so a multi-segment
+        // GDMA crossing 0x2FFFF -> 0x30000 exercises segment chunking.
+        let mut rom = vec![0x90; 2 * 65_536];
+        for (i, b) in rom.iter_mut().enumerate().take(2 * 65_536 - 16) {
+            *b = ((i.wrapping_mul(37)) ^ (i >> 8)) as u8;
+        }
+        let f = rom.len() - 16;
+        rom[f..f + 5].copy_from_slice(&[0xEA, 0x00, 0x00, 0x00, 0xF0]);
+        rom[f + 7] = 0x01; // WSC
+
+        let mut ws = WonderSwan::load(&rom).unwrap();
+        // Enable 64 KiB WSC colour mode and map bank 0 -> seg 2, bank 1 -> seg 3.
+        ws.hw.out_u8(0x60, 0xE0);
+        ws.hw.out_u8(0xC2, 0x00);
+        ws.hw.out_u8(0xC3, 0x01);
+
+        // 1. Multi-segment ROM -> RAM burst crossing 0x2FFFF -> 0x30000 (256 bytes).
+        ws.hw.out_u8(0x40, 0x80);
+        ws.hw.out_u8(0x41, 0xFF);
+        ws.hw.out_u8(0x42, 0x02); // src = 0x2FF80
+        ws.hw.out_u8(0x44, 0x00);
+        ws.hw.out_u8(0x45, 0x10); // dst = 0x1000
+        ws.hw.out_u8(0x46, 0x00);
+        ws.hw.out_u8(0x47, 0x01); // len = 0x0100 (256 bytes)
+        ws.hw.out_u8(0x48, 0x80); // start incrementing GDMA
+        assert_eq!(ws.hw.gdma_src, 0x3_0080);
+        assert_eq!(ws.hw.gdma_dst, 0x1100);
+        assert_eq!(ws.hw.gdma_len, 0);
+        assert_eq!(ws.hw.dma_stall_cycles, 5 + 128);
+        assert_eq!(&ws.hw.ram[0x1000..0x1080], &rom[0xFF80..0x1_0000]);
+        assert_eq!(&ws.hw.ram[0x1080..0x1100], &rom[0x1_0000..0x1_0080]);
+
+        // 2. RAM -> palette RAM (0xFE00) must mark colour palette dirty.
+        ws.hw.display.render_scanline(0, &ws.hw.ram); // clears color_pal_dirty
+        ws.hw.ram[0x1200] = 0x0F;
+        ws.hw.ram[0x1201] = 0x00; // bright blue (0x000F)
+        ws.hw.out_u8(0x40, 0x00);
+        ws.hw.out_u8(0x41, 0x12);
+        ws.hw.out_u8(0x42, 0x00);
+        ws.hw.out_u8(0x44, 0x00);
+        ws.hw.out_u8(0x45, 0xFE);
+        ws.hw.out_u8(0x46, 0x02);
+        ws.hw.out_u8(0x47, 0x00);
+        ws.hw.out_u8(0x48, 0x80);
+        ws.hw.display.render_scanline(0, &ws.hw.ram);
+        assert_eq!(&ws.framebuffer()[0..4], &[0x00, 0x00, 0xFF, 0xFF]);
+
+        // 3. Overlapping RAM -> RAM falls back to sequential word copy (repeating 2-byte pattern).
+        ws.hw.ram[0x2000] = 0xAB;
+        ws.hw.ram[0x2001] = 0xCD;
+        ws.hw.out_u8(0x40, 0x00);
+        ws.hw.out_u8(0x41, 0x20);
+        ws.hw.out_u8(0x42, 0x00);
+        ws.hw.out_u8(0x44, 0x02);
+        ws.hw.out_u8(0x45, 0x20);
+        ws.hw.out_u8(0x46, 0x06);
+        ws.hw.out_u8(0x47, 0x00);
+        ws.hw.out_u8(0x48, 0x80);
+        assert_eq!(&ws.hw.ram[0x2000..0x2008], &[0xAB, 0xCD, 0xAB, 0xCD, 0xAB, 0xCD, 0xAB, 0xCD]);
+
+        // 4. Decrementing GDMA copies backward cleanly.
+        ws.hw.ram[0x3000..0x3004].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        ws.hw.out_u8(0x40, 0x02);
+        ws.hw.out_u8(0x41, 0x30);
+        ws.hw.out_u8(0x42, 0x00);
+        ws.hw.out_u8(0x44, 0x12);
+        ws.hw.out_u8(0x45, 0x30);
+        ws.hw.out_u8(0x46, 0x04);
+        ws.hw.out_u8(0x47, 0x00);
+        ws.hw.out_u8(0x48, 0xC0); // bit 7 start + bit 6 decrement
+        assert_eq!(&ws.hw.ram[0x3010..0x3014], &[0x11, 0x22, 0x33, 0x44]);
     }
 }
