@@ -1672,53 +1672,74 @@ impl V30mz {
         match op {
             0 => {
                 // ROL
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 0x80 != 0;
-                    val = (val << 1) | u8::from(cf);
-                }
+                val = val.rotate_left(u32::from(count & 7));
+                let cf = val & 1 != 0;
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, (val & 0x80 != 0) ^ cf);
             }
             1 => {
                 // ROR
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 1 != 0;
-                    val = (val >> 1) | (u8::from(cf) << 7);
-                }
+                val = val.rotate_right(u32::from(count & 7));
+                let cf = val & 0x80 != 0;
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, ((val ^ (val << 1)) & 0x80) != 0);
             }
             2 => {
-                // RCL
+                // RCL (9-bit rotate left through CF; count is in 1..=31)
                 let mut cf = self.has_flag(flag::CF);
-                for _ in 0..count {
-                    let new_cf = val & 0x80 != 0;
-                    val = (val << 1) | u8::from(cf);
-                    cf = new_cf;
+                let r = if count >= 27 {
+                    count - 27
+                } else if count >= 18 {
+                    count - 18
+                } else if count >= 9 {
+                    count - 9
+                } else {
+                    count
+                };
+                if r > 0 {
+                    let wide = (u32::from(cf) << 8) | u32::from(val);
+                    let shifted = (wide << r) | (wide >> (9 - r));
+                    val = shifted as u8;
+                    cf = shifted & 0x100 != 0;
                 }
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, (val & 0x80 != 0) ^ cf);
             }
             3 => {
-                // RCR
+                // RCR (9-bit rotate right through CF; count is in 1..=31)
                 let mut cf = self.has_flag(flag::CF);
-                for _ in 0..count {
-                    let new_cf = val & 1 != 0;
-                    val = (val >> 1) | (u8::from(cf) << 7);
-                    cf = new_cf;
+                let r = if count >= 27 {
+                    count - 27
+                } else if count >= 18 {
+                    count - 18
+                } else if count >= 9 {
+                    count - 9
+                } else {
+                    count
+                };
+                if r > 0 {
+                    let wide = (u32::from(cf) << 8) | u32::from(val);
+                    let shifted = (wide >> r) | (wide << (9 - r));
+                    val = shifted as u8;
+                    cf = shifted & 0x100 != 0;
                 }
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, ((val ^ (val << 1)) & 0x80) != 0);
             }
             4 | 6 => {
                 // SHL / SAL
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 0x80 != 0;
-                    val <<= 1;
-                }
+                let cf = if count < 8 {
+                    let c = ((val >> (8 - count)) & 1) != 0;
+                    val <<= count;
+                    c
+                } else if count == 8 {
+                    let c = val & 1 != 0;
+                    val = 0;
+                    c
+                } else {
+                    val = 0;
+                    false
+                };
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, (val & 0x80 != 0) ^ cf);
                 self.set_szp8(val);
@@ -1726,22 +1747,32 @@ impl V30mz {
             5 => {
                 // SHR
                 let msb_before = val & 0x80 != 0;
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 1 != 0;
-                    val >>= 1;
-                }
+                let cf = if count < 8 {
+                    let c = ((val >> (count - 1)) & 1) != 0;
+                    val >>= count;
+                    c
+                } else if count == 8 {
+                    val = 0;
+                    msb_before
+                } else {
+                    val = 0;
+                    false
+                };
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, msb_before);
                 self.set_szp8(val);
             }
             7 => {
                 // SAR
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 1 != 0;
-                    val = ((val as i8) >> 1) as u8;
-                }
+                let cf = if count < 8 {
+                    let c = ((val >> (count - 1)) & 1) != 0;
+                    val = ((val as i8) >> count) as u8;
+                    c
+                } else {
+                    let sign = val & 0x80 != 0;
+                    val = if sign { 0xFF } else { 0x00 };
+                    sign
+                };
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, false);
                 self.set_szp8(val);
@@ -1758,53 +1789,58 @@ impl V30mz {
         match op {
             0 => {
                 // ROL
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 0x8000 != 0;
-                    val = (val << 1) | u16::from(cf);
-                }
+                val = val.rotate_left(u32::from(count & 15));
+                let cf = val & 1 != 0;
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, (val & 0x8000 != 0) ^ cf);
             }
             1 => {
                 // ROR
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 1 != 0;
-                    val = (val >> 1) | (u16::from(cf) << 15);
-                }
+                val = val.rotate_right(u32::from(count & 15));
+                let cf = val & 0x8000 != 0;
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, ((val ^ (val << 1)) & 0x8000) != 0);
             }
             2 => {
-                // RCL
+                // RCL (17-bit rotate left through CF; count is in 1..=31)
                 let mut cf = self.has_flag(flag::CF);
-                for _ in 0..count {
-                    let new_cf = val & 0x8000 != 0;
-                    val = (val << 1) | u16::from(cf);
-                    cf = new_cf;
+                let r = if count >= 17 { count - 17 } else { count };
+                if r > 0 {
+                    let wide = (u32::from(cf) << 16) | u32::from(val);
+                    let shifted = (wide << r) | (wide >> (17 - r));
+                    val = shifted as u16;
+                    cf = shifted & 0x1_0000 != 0;
                 }
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, (val & 0x8000 != 0) ^ cf);
             }
             3 => {
-                // RCR
+                // RCR (17-bit rotate right through CF; count is in 1..=31)
                 let mut cf = self.has_flag(flag::CF);
-                for _ in 0..count {
-                    let new_cf = val & 1 != 0;
-                    val = (val >> 1) | (u16::from(cf) << 15);
-                    cf = new_cf;
+                let r = if count >= 17 { count - 17 } else { count };
+                if r > 0 {
+                    let wide = (u32::from(cf) << 16) | u32::from(val);
+                    let shifted = (wide >> r) | (wide << (17 - r));
+                    val = shifted as u16;
+                    cf = shifted & 0x1_0000 != 0;
                 }
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, ((val ^ (val << 1)) & 0x8000) != 0);
             }
             4 | 6 => {
                 // SHL / SAL
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 0x8000 != 0;
-                    val <<= 1;
-                }
+                let cf = if count < 16 {
+                    let c = ((val >> (16 - count)) & 1) != 0;
+                    val <<= count;
+                    c
+                } else if count == 16 {
+                    let c = val & 1 != 0;
+                    val = 0;
+                    c
+                } else {
+                    val = 0;
+                    false
+                };
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, (val & 0x8000 != 0) ^ cf);
                 self.set_szp16(val);
@@ -1812,22 +1848,32 @@ impl V30mz {
             5 => {
                 // SHR
                 let msb_before = val & 0x8000 != 0;
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 1 != 0;
-                    val >>= 1;
-                }
+                let cf = if count < 16 {
+                    let c = ((val >> (count - 1)) & 1) != 0;
+                    val >>= count;
+                    c
+                } else if count == 16 {
+                    val = 0;
+                    msb_before
+                } else {
+                    val = 0;
+                    false
+                };
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, msb_before);
                 self.set_szp16(val);
             }
             7 => {
                 // SAR
-                let mut cf = false;
-                for _ in 0..count {
-                    cf = val & 1 != 0;
-                    val = ((val as i16) >> 1) as u16;
-                }
+                let cf = if count < 16 {
+                    let c = ((val >> (count - 1)) & 1) != 0;
+                    val = ((val as i16) >> count) as u16;
+                    c
+                } else {
+                    let sign = val & 0x8000 != 0;
+                    val = if sign { 0xFFFF } else { 0x0000 };
+                    sign
+                };
                 self.put_flag(flag::CF, cf);
                 self.put_flag(flag::OF, false);
                 self.set_szp16(val);
@@ -2684,5 +2730,217 @@ mod tests {
         assert_eq!(cpu.ip, 0x0000);
         cpu.step(&mut bus); // MOV AX, 0x1234 from new target
         assert_eq!(cpu.r16(reg16::AX), 0x1234);
+    }
+
+    #[test]
+    fn o1_shift8_and_shift16_match_iterative_reference_for_all_ops_and_counts() {
+        fn ref_shift8(cpu: &mut V30mz, op: u8, mut val: u8, count: u8) -> u8 {
+            if count == 0 {
+                return val;
+            }
+            match op {
+                0 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 0x80 != 0;
+                        val = (val << 1) | u8::from(cf);
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, (val & 0x80 != 0) ^ cf);
+                }
+                1 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 1 != 0;
+                        val = (val >> 1) | (u8::from(cf) << 7);
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, ((val ^ (val << 1)) & 0x80) != 0);
+                }
+                2 => {
+                    let mut cf = cpu.has_flag(flag::CF);
+                    for _ in 0..count {
+                        let new_cf = val & 0x80 != 0;
+                        val = (val << 1) | u8::from(cf);
+                        cf = new_cf;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, (val & 0x80 != 0) ^ cf);
+                }
+                3 => {
+                    let mut cf = cpu.has_flag(flag::CF);
+                    for _ in 0..count {
+                        let new_cf = val & 1 != 0;
+                        val = (val >> 1) | (u8::from(cf) << 7);
+                        cf = new_cf;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, ((val ^ (val << 1)) & 0x80) != 0);
+                }
+                4 | 6 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 0x80 != 0;
+                        val <<= 1;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, (val & 0x80 != 0) ^ cf);
+                    cpu.set_szp8(val);
+                }
+                5 => {
+                    let msb_before = val & 0x80 != 0;
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 1 != 0;
+                        val >>= 1;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, msb_before);
+                    cpu.set_szp8(val);
+                }
+                7 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 1 != 0;
+                        val = ((val as i8) >> 1) as u8;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, false);
+                    cpu.set_szp8(val);
+                }
+                _ => unreachable!(),
+            }
+            val
+        }
+
+        fn ref_shift16(cpu: &mut V30mz, op: u8, mut val: u16, count: u8) -> u16 {
+            if count == 0 {
+                return val;
+            }
+            match op {
+                0 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 0x8000 != 0;
+                        val = (val << 1) | u16::from(cf);
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, (val & 0x8000 != 0) ^ cf);
+                }
+                1 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 1 != 0;
+                        val = (val >> 1) | (u16::from(cf) << 15);
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, ((val ^ (val << 1)) & 0x8000) != 0);
+                }
+                2 => {
+                    let mut cf = cpu.has_flag(flag::CF);
+                    for _ in 0..count {
+                        let new_cf = val & 0x8000 != 0;
+                        val = (val << 1) | u16::from(cf);
+                        cf = new_cf;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, (val & 0x8000 != 0) ^ cf);
+                }
+                3 => {
+                    let mut cf = cpu.has_flag(flag::CF);
+                    for _ in 0..count {
+                        let new_cf = val & 1 != 0;
+                        val = (val >> 1) | (u16::from(cf) << 15);
+                        cf = new_cf;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, ((val ^ (val << 1)) & 0x8000) != 0);
+                }
+                4 | 6 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 0x8000 != 0;
+                        val <<= 1;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, (val & 0x8000 != 0) ^ cf);
+                    cpu.set_szp16(val);
+                }
+                5 => {
+                    let msb_before = val & 0x8000 != 0;
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 1 != 0;
+                        val >>= 1;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, msb_before);
+                    cpu.set_szp16(val);
+                }
+                7 => {
+                    let mut cf = false;
+                    for _ in 0..count {
+                        cf = val & 1 != 0;
+                        val = ((val as i16) >> 1) as u16;
+                    }
+                    cpu.put_flag(flag::CF, cf);
+                    cpu.put_flag(flag::OF, false);
+                    cpu.set_szp16(val);
+                }
+                _ => unreachable!(),
+            }
+            val
+        }
+
+        // Exhaustive 8-bit check across all 8 ops, counts 0..32, initial CF, and values 0..=255.
+        for op in 0..8u8 {
+            for count in 0..32u8 {
+                for init_cf in [false, true] {
+                    for val in 0..=255u8 {
+                        let mut a = V30mz::new();
+                        let mut b = V30mz::new();
+                        a.put_flag(flag::CF, init_cf);
+                        b.put_flag(flag::CF, init_cf);
+                        let got = a.shift8(op, val, count);
+                        let want = ref_shift8(&mut b, op, val, count);
+                        assert_eq!(
+                            (got, a.flags),
+                            (want, b.flags),
+                            "shift8 op={op} val={val:#04x} count={count} cf={init_cf}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Comprehensive 16-bit check across edge patterns and deterministic pseudo-random values.
+        let mut samples = vec![
+            0x0000u16, 0x0001, 0x0002, 0x007F, 0x0080, 0x00FF, 0x0100, 0x5555, 0x7FFF, 0x8000,
+            0x8001, 0xAAAA, 0xC000, 0xFF00, 0xFFFE, 0xFFFF,
+        ];
+        let mut seed = 0x0123_4567_89AB_CDEFu64;
+        for _ in 0..64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            samples.push((seed >> 48) as u16);
+        }
+        for op in 0..8u8 {
+            for count in 0..32u8 {
+                for init_cf in [false, true] {
+                    for &val in &samples {
+                        let mut a = V30mz::new();
+                        let mut b = V30mz::new();
+                        a.put_flag(flag::CF, init_cf);
+                        b.put_flag(flag::CF, init_cf);
+                        let got = a.shift16(op, val, count);
+                        let want = ref_shift16(&mut b, op, val, count);
+                        assert_eq!(
+                            (got, a.flags),
+                            (want, b.flags),
+                            "shift16 op={op} val={val:#06x} count={count} cf={init_cf}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
