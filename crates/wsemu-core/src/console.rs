@@ -609,6 +609,67 @@ impl Bus for Hardware {
         let bit = 7 - active.leading_zeros() as u8;
         Some((self.int_base & 0xF8) | bit)
     }
+
+    #[inline]
+    fn try_rep_stos(&mut self, dst_phys: u32, val: u16, word: bool, count: usize) -> bool {
+        let bytes = count * if word { 2 } else { 1 };
+        let dst_start = (dst_phys & 0xF_FFFF) as usize;
+        let dst_end = dst_start + bytes;
+        let ram_limit = if self.ram_is_64k() { 0x1_0000 } else { 0x4000 };
+        if dst_end > ram_limit || self.audio.sdma_reads_ram() {
+            return false;
+        }
+        let wave_base = (usize::from(self.audio.wave_base) << 6) & (ram_limit - 1);
+        if dst_start < wave_base + 64 && dst_end > wave_base {
+            return false;
+        }
+        if word {
+            let pair = val.to_le_bytes();
+            if pair[0] == pair[1] {
+                self.ram[dst_start..dst_end].fill(pair[0]);
+            } else {
+                for slot in self.ram[dst_start..dst_end].as_chunks_mut::<2>().0 {
+                    *slot = pair;
+                }
+            }
+        } else {
+            self.ram[dst_start..dst_end].fill(val as u8);
+        }
+        if dst_end > 0xFE00 {
+            self.display.mark_color_palette_dirty();
+        }
+        true
+    }
+
+    #[inline]
+    fn try_rep_movs(&mut self, src_phys: u32, dst_phys: u32, word: bool, count: usize) -> bool {
+        let bytes = count * if word { 2 } else { 1 };
+        let dst_start = (dst_phys & 0xF_FFFF) as usize;
+        let dst_end = dst_start + bytes;
+        let ram_limit = if self.ram_is_64k() { 0x1_0000 } else { 0x4000 };
+        if dst_end > ram_limit || self.audio.sdma_reads_ram() {
+            return false;
+        }
+        let wave_base = (usize::from(self.audio.wave_base) << 6) & (ram_limit - 1);
+        if dst_start < wave_base + 64 && dst_end > wave_base {
+            return false;
+        }
+        let src = src_phys & 0xF_FFFF;
+        let src_usize = src as usize;
+        if src >= 0x2_0000 && ((src & 0xFFFF) as usize) + bytes <= 0x1_0000 {
+            self.ram[dst_start..dst_end].copy_from_slice(self.cart.rom_slice(src, bytes));
+        } else if src_usize + bytes <= ram_limit
+            && (src_usize + bytes <= dst_start || dst_end <= src_usize)
+        {
+            self.ram.copy_within(src_usize..src_usize + bytes, dst_start);
+        } else {
+            return false;
+        }
+        if dst_end > 0xFE00 {
+            self.display.mark_color_palette_dirty();
+        }
+        true
+    }
 }
 
 /// Bus wrapper used to verify that one full iteration of a short backward loop
@@ -827,7 +888,11 @@ impl WonderSwan {
 
             let prev_cs = self.cpu.sreg[seg::CS];
             let prev_ip = self.cpu.ip;
-            let cyc = self.cpu.step(&mut self.hw);
+            let to_line_end = CYCLES_PER_LINE - self.hw.line_cycles;
+            let audio_gap =
+                self.hw.audio.cycles_to_next_event().saturating_sub(self.hw.audio_pending);
+            let rep_budget = to_line_end.min(audio_gap).saturating_sub(1).min(max_cycles - ran);
+            let cyc = self.cpu.step_batched(&mut self.hw, rep_budget);
             let stall = self.hw.dma_stall_cycles;
             self.hw.dma_stall_cycles = 0;
             let step_total = cyc + stall;
@@ -843,12 +908,12 @@ impl WonderSwan {
                 break 'frame;
             }
 
-            // Detect short backward branches (`<= 32` bytes) that repeat a pure,
-            // state-invariant busy-wait polling loop (e.g. waiting for VBlank/HBlank
-            // or a RAM flag updated by an ISR) and skip whole iterations up to
-            // strictly before the next scanline or audio event.
+            // Detect short backward branches (`1..=32` bytes; strictly `new_ip < prev_ip` so
+            // repeated string instructions with `new_ip == prev_ip` never trigger `PollProbeBus`)
+            // that repeat a pure, state-invariant busy-wait polling loop and skip whole iterations
+            // up to strictly before the next scanline or audio event.
             let new_ip = self.cpu.ip;
-            if new_ip <= prev_ip && prev_ip - new_ip <= 32 {
+            if new_ip < prev_ip && prev_ip - new_ip <= 32 {
                 let new_cs = self.cpu.sreg[seg::CS];
                 if new_cs == prev_cs
                     && !self.cpu.halted
@@ -1494,5 +1559,91 @@ mod tests {
         ws.hw.out_u8(0x47, 0x00);
         ws.hw.out_u8(0x48, 0xC0); // bit 7 start + bit 6 decrement
         assert_eq!(&ws.hw.ram[0x3010..0x3014], &[0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn batched_rep_movs_and_stos_match_eager_execution() {
+        // Exercises REP STOSW (RAM + palette RAM 0xFE00), REP MOVSW (ROM -> RAM and disjoint
+        // RAM -> RAM), overlapping REP MOVSB (must fall back), and REP STOSB into wavetable RAM
+        // (must fall back) while Ch1 audio is active across scanlines and audio events.
+        let mut rom = vec![0x90; 65_536];
+        for i in 0..256usize {
+            rom[0x1000 + i] = ((i * 13) ^ 0x5A) as u8;
+        }
+        #[rustfmt::skip]
+        let setup: &[u8] = &[
+            0xFA,                               // CLI
+            0x31, 0xC0,                         // XOR AX, AX
+            0x8E, 0xD8,                         // MOV DS, AX
+            0x8E, 0xC0,                         // MOV ES, AX
+            0x8E, 0xD0,                         // MOV SS, AX
+            0xBC, 0x00, 0x20,                   // MOV SP, 0x2000
+            0xB0, 0xE0, 0xE6, 0x60,             // WSC 4bpp packed (64 KiB RAM)
+            0xB0, 0x01, 0xE6, 0x8F,             // wave_base = 0x0040
+            0xB0, 0xD0, 0xE6, 0x80,             // Ch1 period = 48
+            0xB0, 0x07, 0xE6, 0x81,
+            0xB0, 0xEE, 0xE6, 0x88,             // Ch1 vol = 0xEE
+            0xB0, 0x09, 0xE6, 0x91,             // output enable
+            0xB0, 0x01, 0xE6, 0x90,             // Ch1 enable
+            0xFC,                               // CLD
+            // Seed 0x0A00 = 0x5A for the overlapping REP MOVSB test.
+            0xC6, 0x06, 0x00, 0x0A, 0x5A,       // MOV BYTE [0x0A00], 0x5A
+        ];
+        #[rustfmt::skip]
+        let body: &[u8] = &[
+            // 1. REP STOSW filling 0x0400..0x0600 (256 words) with 0x1234
+            0xB8, 0x34, 0x12,                   // MOV AX, 0x1234
+            0xBF, 0x00, 0x04,                   // MOV DI, 0x0400
+            0xB9, 0x00, 0x01,                   // MOV CX, 256
+            0xF3, 0xAB,                         // REP STOSW
+            // 2. REP STOSW into palette RAM 0xFE00 (8 words = bright green 0x00F0)
+            0xB8, 0xF0, 0x00,                   // MOV AX, 0x00F0
+            0xBF, 0x00, 0xFE,                   // MOV DI, 0xFE00
+            0xB9, 0x08, 0x00,                   // MOV CX, 8
+            0xF3, 0xAB,                         // REP STOSW
+            // 3. REP MOVSW from ROM F000:1000 -> RAM 0000:0800 (128 words)
+            0xB8, 0x00, 0xF0,                   // MOV AX, 0xF000
+            0x8E, 0xD8,                         // MOV DS, AX
+            0xBE, 0x00, 0x10,                   // MOV SI, 0x1000
+            0xBF, 0x00, 0x08,                   // MOV DI, 0x0800
+            0xB9, 0x80, 0x00,                   // MOV CX, 128
+            0xF3, 0xA5,                         // REP MOVSW
+            // 4. Overlapping REP MOVSB in RAM: DS=0, SI=0x0A00, DI=0x0A01, CX=32
+            0x31, 0xC0,                         // XOR AX, AX
+            0x8E, 0xD8,                         // MOV DS, AX
+            0xBE, 0x00, 0x0A,                   // MOV SI, 0x0A00
+            0xBF, 0x01, 0x0A,                   // MOV DI, 0x0A01
+            0xB9, 0x20, 0x00,                   // MOV CX, 32
+            0xF3, 0xA4,                         // REP MOVSB
+            // 5. REP STOSB touching wavetable RAM at 0x0040 (must fall back & flush)
+            0xB0, 0xF0,                         // MOV AL, 0xF0
+            0xBF, 0x40, 0x00,                   // MOV DI, 0x0040
+            0xB9, 0x10, 0x00,                   // MOV CX, 16
+            0xF3, 0xAA,                         // REP STOSB
+        ];
+        rom[..setup.len()].copy_from_slice(setup);
+        let body_start = setup.len();
+        rom[body_start..body_start + body.len()].copy_from_slice(body);
+        let jmp_pos = body_start + body.len();
+        let rel = (-(body.len() as i8 + 2)) as u8;
+        rom[jmp_pos] = 0xEB;
+        rom[jmp_pos + 1] = rel;
+        rom[0xFFF0..0xFFF5].copy_from_slice(&[0xEA, 0x00, 0x00, 0x00, 0xF0]);
+        rom[0xFFF7] = 0x01;
+
+        let mut fast = WonderSwan::load(&rom).unwrap();
+        let mut eager = WonderSwan::load(&rom).unwrap();
+        for f in 0..4 {
+            fast.run_frame(Input::NONE);
+            run_frame_eager(&mut eager, Input::NONE);
+            assert_eq!(fast.cpu, eager.cpu, "cpu diverged on frame {f}");
+            assert_eq!(fast.ram_hash(), eager.ram_hash(), "ram diverged on frame {f}");
+            assert_eq!(fast.framebuffer(), eager.framebuffer(), "fb diverged on frame {f}");
+            assert_eq!(fast.audio(), eager.audio(), "audio diverged on frame {f}");
+        }
+        // Confirm overlapping copy filled 0x0A00..=0x0A20 with 0x5A.
+        assert!(fast.hw.ram[0x0A00..=0x0A20].iter().all(|&b| b == 0x5A));
+        // Confirm palette write rendered bright green backdrop.
+        assert_eq!(&fast.framebuffer()[0..4], &[0x00, 0xFF, 0x00, 0xFF]);
     }
 }

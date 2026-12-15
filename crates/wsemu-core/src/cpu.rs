@@ -123,6 +123,22 @@ pub trait Bus {
     fn poll_nmi(&mut self) -> bool {
         false
     }
+
+    /// Optional fast bulk fill for `REP STOS` (`DF == 0`, no segment wraparound,
+    /// executing outside internal RAM). Returns `true` if `count` elements (bytes
+    /// when `!word`, little-endian words when `word`) were filled without observable
+    /// side effects; `false` falls back to single-iteration stepping.
+    fn try_rep_stos(&mut self, _dst_phys: u32, _val: u16, _word: bool, _count: usize) -> bool {
+        false
+    }
+
+    /// Optional fast bulk copy for `REP MOVS` (`DF == 0`, no segment wraparound,
+    /// executing outside internal RAM). Returns `true` if `count` elements were
+    /// copied without observable side effects; `false` falls back to single-iteration
+    /// stepping.
+    fn try_rep_movs(&mut self, _src_phys: u32, _dst_phys: u32, _word: bool, _count: usize) -> bool {
+        false
+    }
 }
 
 /// Precomputed `SF | ZF | PF` flags for every 8-bit result `0..=255`.
@@ -406,6 +422,18 @@ impl V30mz {
     /// Execute one V30MZ instruction (or service a pending interrupt / idle
     /// while halted) and return the number of CPU cycles elapsed.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        self.step_inner(bus, 0)
+    }
+
+    /// Execute one V30MZ instruction, allowing `REP MOVS`/`REP STOS` to batch
+    /// multiple iterations strictly within `rep_budget` master cycles when the
+    /// bus confirms no side effects or hardware events occur inside the budget.
+    pub fn step_batched<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
+        self.step_inner(bus, rep_budget)
+    }
+
+    #[inline(always)]
+    fn step_inner<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
         // Check interrupts unless inhibited by the previous instruction (STI / MOV SS / POP SS).
         let inhibit = self.irq_inhibit;
         self.irq_inhibit = false;
@@ -429,7 +457,8 @@ impl V30mz {
         }
 
         let tf_before = self.has_flag(flag::TF);
-        let cycles = self.exec_instruction(bus);
+        let budget = if tf_before { 0 } else { rep_budget };
+        let cycles = self.exec_instruction(bus, budget);
 
         // Single-step trap (INT 1) fires after an instruction if TF was set
         // before it and interrupts are not inhibited by MOV SS / POP SS / STI.
@@ -439,7 +468,7 @@ impl V30mz {
         cycles
     }
 
-    fn exec_instruction<B: Bus>(&mut self, bus: &mut B) -> u32 {
+    fn exec_instruction<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
         let start_ip = self.ip;
         let mut seg_override: Option<usize> = None;
         let mut rep = RepMode::None;
@@ -941,8 +970,24 @@ impl V30mz {
             }
 
             // --- String instructions (0xA4..=0xAF) ---
-            0xA4 => self.exec_string_movs(bus, false, seg_override, rep, start_ip),
-            0xA5 => self.exec_string_movs(bus, true, seg_override, rep, start_ip),
+            0xA4 => self.exec_string_movs(
+                bus,
+                false,
+                seg_override,
+                rep,
+                start_ip,
+                prefix_cycles,
+                rep_budget,
+            ),
+            0xA5 => self.exec_string_movs(
+                bus,
+                true,
+                seg_override,
+                rep,
+                start_ip,
+                prefix_cycles,
+                rep_budget,
+            ),
             0xA6 => self.exec_string_cmps(bus, false, seg_override, rep, start_ip),
             0xA7 => self.exec_string_cmps(bus, true, seg_override, rep, start_ip),
             0xA8 => {
@@ -955,8 +1000,8 @@ impl V30mz {
                 self.logic_flags16(self.r16(reg16::AX) & imm);
                 1
             }
-            0xAA => self.exec_string_stos(bus, false, rep, start_ip),
-            0xAB => self.exec_string_stos(bus, true, rep, start_ip),
+            0xAA => self.exec_string_stos(bus, false, rep, start_ip, prefix_cycles, rep_budget),
+            0xAB => self.exec_string_stos(bus, true, rep, start_ip, prefix_cycles, rep_budget),
             0xAC => self.exec_string_lods(bus, false, seg_override, rep, start_ip),
             0xAD => self.exec_string_lods(bus, true, seg_override, rep, start_ip),
             0xAE => self.exec_string_scas(bus, false, rep, start_ip),
@@ -2202,6 +2247,7 @@ impl V30mz {
         if self.has_flag(flag::DF) { step.wrapping_neg() } else { step }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_string_movs<B: Bus>(
         &mut self,
         bus: &mut B,
@@ -2209,19 +2255,49 @@ impl V30mz {
         seg_override: Option<usize>,
         rep: RepMode,
         start_ip: u16,
+        prefix_cycles: u32,
+        rep_budget: u32,
     ) -> u32 {
+        let src_seg = seg_override.unwrap_or(seg::DS);
+        let si = self.gpr[reg16::SI];
+        let di = self.gpr[reg16::DI];
         if rep != RepMode::None {
-            if self.gpr[reg16::CX] == 0 {
+            let cx = self.gpr[reg16::CX];
+            if cx == 0 {
                 return 5;
             }
-            self.gpr[reg16::CX] = self.gpr[reg16::CX].wrapping_sub(1);
+            let iter_cycles = prefix_cycles + 5;
+            if cx > 1
+                && rep_budget >= iter_cycles * 2
+                && self.prefetch_len == 0
+                && !self.has_flag(flag::DF)
+                && Self::phys(self.sreg[seg::CS], start_ip) >= 0x1_0000
+                && Self::phys(self.sreg[seg::CS], self.ip) >= 0x1_0000
+            {
+                let count = (rep_budget / iter_cycles).min(u32::from(cx)) as u16;
+                let total_bytes = usize::from(count) * if word { 2 } else { 1 };
+                if usize::from(si) + total_bytes <= 0x1_0000
+                    && usize::from(di) + total_bytes <= 0x1_0000
+                {
+                    let src_phys = Self::phys(self.sreg[src_seg], si);
+                    let dst_phys = Self::phys(self.sreg[seg::ES], di);
+                    if bus.try_rep_movs(src_phys, dst_phys, word, usize::from(count)) {
+                        let rem = cx - count;
+                        self.gpr[reg16::CX] = rem;
+                        self.gpr[reg16::SI] = si.wrapping_add(total_bytes as u16);
+                        self.gpr[reg16::DI] = di.wrapping_add(total_bytes as u16);
+                        if rem != 0 {
+                            self.ip = start_ip;
+                        }
+                        return (u32::from(count) - 1) * iter_cycles + 5;
+                    }
+                }
+            }
+            self.gpr[reg16::CX] = cx.wrapping_sub(1);
             if self.gpr[reg16::CX] != 0 {
                 self.ip = start_ip;
             }
         }
-        let src_seg = seg_override.unwrap_or(seg::DS);
-        let si = self.gpr[reg16::SI];
-        let di = self.gpr[reg16::DI];
         if word {
             let v = self.mem_read_u16(bus, src_seg, si);
             self.mem_write_u16(bus, seg::ES, di, v);
@@ -2281,17 +2357,43 @@ impl V30mz {
         word: bool,
         rep: RepMode,
         start_ip: u16,
+        prefix_cycles: u32,
+        rep_budget: u32,
     ) -> u32 {
+        let di = self.gpr[reg16::DI];
         if rep != RepMode::None {
-            if self.gpr[reg16::CX] == 0 {
+            let cx = self.gpr[reg16::CX];
+            if cx == 0 {
                 return 3;
             }
-            self.gpr[reg16::CX] = self.gpr[reg16::CX].wrapping_sub(1);
+            let iter_cycles = prefix_cycles + 3;
+            if cx > 1
+                && rep_budget >= iter_cycles * 2
+                && self.prefetch_len == 0
+                && !self.has_flag(flag::DF)
+                && Self::phys(self.sreg[seg::CS], start_ip) >= 0x1_0000
+                && Self::phys(self.sreg[seg::CS], self.ip) >= 0x1_0000
+            {
+                let count = (rep_budget / iter_cycles).min(u32::from(cx)) as u16;
+                let total_bytes = usize::from(count) * if word { 2 } else { 1 };
+                if usize::from(di) + total_bytes <= 0x1_0000 {
+                    let dst_phys = Self::phys(self.sreg[seg::ES], di);
+                    if bus.try_rep_stos(dst_phys, self.r16(reg16::AX), word, usize::from(count)) {
+                        let rem = cx - count;
+                        self.gpr[reg16::CX] = rem;
+                        self.gpr[reg16::DI] = di.wrapping_add(total_bytes as u16);
+                        if rem != 0 {
+                            self.ip = start_ip;
+                        }
+                        return (u32::from(count) - 1) * iter_cycles + 3;
+                    }
+                }
+            }
+            self.gpr[reg16::CX] = cx.wrapping_sub(1);
             if self.gpr[reg16::CX] != 0 {
                 self.ip = start_ip;
             }
         }
-        let di = self.gpr[reg16::DI];
         if word {
             self.mem_write_u16(bus, seg::ES, di, self.r16(reg16::AX));
         } else {
