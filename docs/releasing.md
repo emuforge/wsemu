@@ -47,7 +47,7 @@ Artifacts published for each release (shown with `<prefix>` = `wsemu-<commit>` o
 Every release file carries a GitHub build provenance attestation:
 
 ```sh
-gh attestation verify <file> --repo emuforge/wsemu
+gh attestation verify <file> --repo emuforge/wsemu --signer-repo emuforge/forge
 ```
 
 `wsemu --version` prints the release version or commit hash that a binary was built from.
