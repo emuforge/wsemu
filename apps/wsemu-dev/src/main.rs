@@ -73,8 +73,13 @@ fn script_input(frame: usize) -> Input {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    let usage = "usage: wsemu-dev <run|core|verify|reload|shot|diag|trace|state-diag|wav> <rom> [frames] [out]";
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help" | "help")) {
+        println!("{usage}");
+        return ExitCode::SUCCESS;
+    }
     if args.len() < 2 {
-        eprintln!("usage: wsemu-dev <run|core|verify|reload|shot|diag|wav> <rom> [frames] [out]");
+        eprintln!("{usage}");
         return ExitCode::from(2);
     }
 

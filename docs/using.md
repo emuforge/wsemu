@@ -82,6 +82,12 @@ back to the cartridge footer orientation bit (`0x0C` bit 0) otherwise.
 
 ## Settings
 
+Press `F1`, `Escape`, or the gamepad Guide button in standalone mode to open the shared
+`forge-app` mini-frontend pause menu. It supports gamepad, keyboard, mouse, and touch navigation
+across 16 languages (matching the OS locale automatically), with DPI-aware landscape and portrait
+layouts, ten savestate slot cards with thumbnails, and categorized display, audio, core, controls,
+and touch settings.
+
 The menu contains shared `forge-app` settings (Fullscreen, Aspect, Integer Scale, VSync, Show FPS,
 Volume) plus the WonderSwan settings below (defined in `apps/wsemu/src/lib.rs`). Because the
 WonderSwan is a handheld, **Aspect** defaults to the screen's native shape (`224:144` horizontal or
@@ -127,7 +133,7 @@ paths on macOS/Windows, and app-private storage on Android/iOS.
 
 See [Savestates](savestates.md) for the exact savestate format and compatibility guarantees.
 
-## Platform notes
+## Platform notes and the emuforge ecosystem
 
 - **Linux (x86-64 and arm64, glibc and musl):** Published as `.AppImage` and `.tar.gz` archives
   plus standalone libretro/C core zips. Wayland, X11, and audio backends are loaded at run time.
@@ -139,10 +145,18 @@ See [Savestates](savestates.md) for the exact savestate format and compatibility
   provider.
 - **iOS (arm64):** Published as an unsigned/ad-hoc `.ipa` for sideloading and an iOS core
   framework archive (`-arm64-ios-core.zip`).
+- **WebAssembly (`wasm32`) and [wasmemu](https://emuforge.org/web/):** Zero-import `wsemu.wasm`
+  module paired with `forge`'s shared `emuforge-worker.mjs` runtime and `wasmemu-ui.wasm`
+  in-game overlay, capable of loading `.ws`, `.wsc`, and `.zip` files directly in a browser.
+  Published automatically to the `stable` and `nightly` channels at `wasmemu.emuforge.org` for
+  embedding with `<emuforge-player>` or bundling with `wasmemu-pack`.
+- **[emuforge frontend](https://emuforge.org/frontend/):** Multi-system desktop and mobile app
+  that downloads wsemu's SHA-256-verified `forge-c` core on demand and shares cartridge saves and
+  savestates with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** Self-hosted library server that plays your games
+  in any browser via WebAssembly or streams them from the server, pairs with the emuforge app for
+  native playback, and syncs saves and savestates across devices.
 - **Libretro and `forge-c` front ends:** `apps/wsemu-libretro` dual-exports both the libretro API
-  (`retro_*`) and the emuforge C API (`emuforge_*` v0.2 with embedded icon, controller layout/SVG,
+  (`retro_*`) and the emuforge C API (`emuforge_*` with embedded icon, controller layout/SVG,
   and footer-based game identification). Use the platform `-libretro.zip` archive or run
   `wsemu --install-libretro DIR`.
-- **WebAssembly (`wasm32`):** The `-wasm32.zip` release contains a zero-import `wsemu.wasm` module,
-  `wsemu.json` metadata, and `emuforge-wasm.mjs` / `emuforge-wasm.d.ts` bindings capable of loading
-  `.ws`, `.wsc`, and `.zip` files directly in a browser.

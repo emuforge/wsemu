@@ -68,6 +68,6 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 - Commit each milestone as it is built (scaffold/license/logo, CPU, bus/mappers,
   video/audio, boot replacement/savestates, apps/lab/packages/CI, playtest fixes
   and optimization passes) once its tests pass. Never squash these milestones.
-- `tools/check.sh` MUST pass before every push. Say which checks ran and which
-  did not.
+- `tools/check.sh` (format, clippy, tests, bins, licenses, markdown) MUST pass
+  before every push. Say which checks ran and which did not.
 - No AI attribution lines in commits. No comparison with other emulator projects.

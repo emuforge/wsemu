@@ -10,7 +10,7 @@ emulation. Pocket Challenge V2 is out of scope. **State** is *done*, *started*, 
 
 | Feature | State |
 |---|---|
-| Standalone app, `--control`, `--core`, `forge-c` C API (v0.2), libretro core, and WebAssembly core | done: standalone (`apps/wsemu`), dual-export libretro + `forge-c` (`apps/wsemu-libretro`), and zero-import Wasm (`apps/wsemu-wasm`) are published on CI releases ([Releasing](releasing.md)) |
+| Standalone app, `--control`, `--core`, `forge-c` C API, libretro core, and WebAssembly core | done: standalone (`apps/wsemu`), dual-export libretro + `forge-c` (`apps/wsemu-libretro`), and zero-import Wasm (`apps/wsemu-wasm`) are published on CI releases ([Releasing](releasing.md)) |
 | Open games from file picker or command line | done: `.ws`, `.wsc`, or `.zip` archives |
 | Shared `forge-app` menu overlay: pause, savestates, controls, settings, reset, quit | done |
 | Window, fullscreen, native aspect ratio (`224:144` / `144:224`), integer scaling, VSync, FPS display, screenshots | done |

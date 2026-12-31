@@ -6,7 +6,7 @@ You need the Rust toolchain named in `rust-toolchain.toml`.
 cargo build --release
 cargo test --workspace
 tools/check.sh          # everything CI runs; run before every push
-tools/check.sh clippy   # one part only: format, clippy, tests, licenses, or markdown
+tools/check.sh clippy   # one part only: format, clippy, tests, bins, licenses, or markdown
 ```
 
 `tools/check.sh` also requires `cargo-deny` and `forge-docs`:
@@ -30,7 +30,7 @@ See [Using wsemu](using.md) for the complete control mapping, vertical control r
 and default-built extras.
 
 **Libretro and `forge-c` core (`apps/wsemu-libretro`):** dual-exports both the libretro API
-(`retro_*`) via `forge-libretro` and the emuforge C API (`emuforge_*` v0.2) via `forge-c`, with
+(`retro_*`) via `forge-libretro` and the emuforge C API (`emuforge_*`) via `forge-c`, with
 embedded icon, controller layout/SVG assets, and cartridge footer identification:
 
 ```sh

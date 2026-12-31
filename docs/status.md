@@ -21,8 +21,8 @@ says what comes next. What individual games do belongs in the
 | App | Crate | State |
 |---|---|---|
 | Standalone app | `apps/wsemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), macOS (universal), iOS (arm64), Windows (x86-64), Android (arm64); overlay menu (native 224x144 / 144x224 aspect), 10 savestate slots, battery saves (SRAM/EEPROM), auto-rotating vertical controls, `--control`, `--core`, and default-built extras ([Using wsemu](using.md)) |
-| Libretro and `forge-c` core | `apps/wsemu-libretro` | Implemented: single `cdylib` dual-exporting libretro (`retro_*`) and emuforge C API (`emuforge_*` v0.2) with embedded icon, controller layout/SVG assets, and cartridge footer identification |
-| WebAssembly core | `apps/wsemu-wasm` | Implemented on `forge-wasm`: zero-import `wasm32` module with JS/TS bindings and native `.zip` / `.ws` / `.wsc` loading |
+| Libretro and `forge-c` core | `apps/wsemu-libretro` | Implemented: single `cdylib` dual-exporting libretro (`retro_*`) and emuforge C API (`emuforge_*`) with embedded icon, controller layout/SVG assets, and cartridge footer identification |
+| WebAssembly core | `apps/wsemu-wasm` | Implemented on `forge-wasm`: zero-import `wasm32` module with JS/TS bindings, `wasmemu` channel publishing, and native `.zip` / `.ws` / `.wsc` loading |
 | Developer CLI | `apps/wsemu-dev` | Implemented: headless `run`, `core`, `verify`, `reload`, `shot`, `diag`, `trace`, `state-diag`, and `wav` commands |
 | Compatibility lab | `apps/wsemu-lab` | Implemented on `forge-sweep`: unattended sweeps, playtesting sessions (`play`), determinism/savestate checks (`steady`), `identify`, `summary`, and `pack` |
 
